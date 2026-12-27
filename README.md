@@ -62,8 +62,16 @@ SALLYPORT_DATA_DIR=/data/local/tmp/sallyport-data \
 
 `nixosModules.default` provides `services.sallyport.enable`; when armed state
 exists on `/boot/EFI/sallyport/state.env`, the oneshot records `state=booted`
-and boot metadata on the ESP. Slot restoration (`qbootctl`) is intentionally
-not implemented in Phase 0 and remains a Phase 1 gate.
+and boot metadata on the ESP. When `services.sallyport.restoreSlot = true`,
+it restores the previous Android active slot with qbootctl.
+
+**qbootctl safety:** nixpkgs qbootctl 0.2.2 has the upstream slot-switching bug
+fixed by linux-msm/qbootctl PR #7 (switching back from `_a` to `_b` left the
+real partition type GUID on `_a` and the inactive placeholder
+`77036CD4-03D5-42BB-8ED1-37E5A88BAA34` on `_b`). The NixOS module applies
+`nixos/qbootctl-pr7.patch` locally via `pkgs.qbootctl.overrideAttrs` and adds
+OnePlus `oplus_sec_a/b` to the swap list. Do not use unpatched qbootctl 0.2.2
+for A -> B slot restoration.
 
 ## Non-goals (Phase 0)
 
