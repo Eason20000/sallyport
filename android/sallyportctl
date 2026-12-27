@@ -63,6 +63,9 @@ EXPECTED_INIT_BOOT_SIZE=__missing__
 EXPECTED_DTBO_SIZE=__missing__
 EXPECTED_PVMFW_SIZE=__missing__
 EXPECTED_ESP_SIZE=__missing__
+KNOWN_STOCK_BOOT_A_SHA256=__missing__
+KNOWN_STOCK_BOOT_B_SHA256=__missing__
+KNOWN_MU_SILICIUM_SHA256=__missing__
 
 load_profile() {
   if [ ! -f "$PROFILE_FILE" ] || [ -L "$PROFILE_FILE" ] || [ ! -r "$PROFILE_FILE" ]; then
@@ -99,6 +102,9 @@ load_profile() {
       EXPECTED_DTBO_SIZE) EXPECTED_DTBO_SIZE=$v ;;
       EXPECTED_PVMFW_SIZE) EXPECTED_PVMFW_SIZE=$v ;;
       EXPECTED_ESP_SIZE) EXPECTED_ESP_SIZE=$v ;;
+      KNOWN_STOCK_BOOT_A_SHA256) KNOWN_STOCK_BOOT_A_SHA256=$v ;;
+      KNOWN_STOCK_BOOT_B_SHA256) KNOWN_STOCK_BOOT_B_SHA256=$v ;;
+      KNOWN_MU_SILICIUM_SHA256) KNOWN_MU_SILICIUM_SHA256=$v ;;
       *) say "profile.error=unknown_key:$k"; return 1 ;;
     esac
   done < "$PROFILE_FILE"
@@ -244,6 +250,15 @@ check_bootctl() {
     fi
   done
 
+  inactive_slot=unknown
+  inactive_suffix=unknown
+  if [ "$current_slot" = "0" ]; then
+    inactive_slot=1
+    inactive_suffix=_b
+  elif [ "$current_slot" = "1" ]; then
+    inactive_slot=0
+    inactive_suffix=_a
+  fi
   [ "$bootctl_ok" = "1" ] || slot_ok=0
   if [ "$bootctl_ok" = "1" ]; then
     [ "$current_slot" = "$active_slot" ] || slot_ok=0
@@ -294,6 +309,79 @@ check_ota_prefs() {
   return 0
 }
 
+check_esp() {
+  esp_ok=yes
+  esp_mnt="$DATA_DIR/mnt"
+  mkdir -p "$esp_mnt" 2>/dev/null || { say "esp.mount=unavailable"; esp_ok=no; return 1; }
+  chmod 700 "$esp_mnt" 2>/dev/null || true
+  if ! mount -t vfat -o ro /dev/block/by-name/esp "$esp_mnt" 2>/dev/null; then
+    say "esp.mount=unavailable"
+    esp_ok=no
+    return 1
+  fi
+  say "esp.mount=ok"
+  state_file="$esp_mnt/EFI/sallyport/state.env"
+  if [ -f "$state_file" ]; then
+    state_val=""
+    while IFS='=' read -r k v || [ -n "${k:-}" ]; do
+      [ "$k" = "state" ] && { state_val=$v; break; }
+    done < "$state_file"
+    state_val=$(printf '%s' "$state_val" | tr -d '\r\n')
+    [ -n "$state_val" ] || state_val=invalid
+    say "esp.state_file=present"
+    say "esp.state=$state_val"
+  else
+    say "esp.state_file=missing"
+    say "esp.state=clean"
+  fi
+  if ! umount "$esp_mnt" 2>/dev/null; then
+    say "esp.umount=error"
+    esp_ok=no
+    return 1
+  fi
+  say "esp.umount=ok"
+  return 0
+}
+
+classify_inactive_boot() {
+  boot_class=unknown
+  boot_sha=unavailable
+  if [ "$inactive_slot" = "unknown" ] || [ "$inactive_suffix" = "unknown" ]; then
+    say "boot.inactive_slot=unknown"
+    say "boot.inactive_class=unknown"
+    boot_ok=no
+    return 1
+  fi
+  say "boot.inactive_slot=$inactive_suffix"
+  part="boot_${inactive_suffix}"
+  if [ ! -b "/dev/block/by-name/$part" ]; then
+    say "boot.inactive_class=unavailable"
+    boot_ok=no
+    return 1
+  fi
+  sum=$(sha256sum "/dev/block/by-name/$part" 2>/dev/null)
+  sum=${sum%% *}
+  if [ -z "$sum" ]; then
+    say "boot.inactive_class=unavailable"
+    boot_ok=no
+    return 1
+  fi
+  boot_sha=$sum
+  if [ "$sum" = "$KNOWN_MU_SILICIUM_SHA256" ]; then
+    boot_class=mu-silicium
+  elif [ "$sum" = "$KNOWN_STOCK_BOOT_A_SHA256" ] || [ "$sum" = "$KNOWN_STOCK_BOOT_B_SHA256" ]; then
+    boot_class=stock-known
+  else
+    boot_class=unknown
+  fi
+  say "boot.inactive_sha256=$boot_sha"
+  say "boot.inactive_class=$boot_class"
+  case "$boot_class" in
+    stock-known|mu-silicium) boot_ok=yes; return 0 ;;
+    *) boot_ok=no; return 1 ;;
+  esac
+}
+
 audit() {
   need_root
   mkdir -p "$DATA_DIR" 2>/dev/null || fail "cannot create state dir"
@@ -305,9 +393,13 @@ audit() {
     say "sallyport.mode=read_only"
     say "sallyport.timestamp=$(date -u +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || date 2>/dev/null || echo unknown)"
     if check_profile; then profile_ok=yes; else profile_ok=no; fi
+    inactive_slot=unknown
+    inactive_suffix=unknown
     if check_bootctl; then bootctl_ok=yes; else bootctl_ok=no; fi
+    if check_esp; then esp_ok=yes; else esp_ok=no; fi
+    if classify_inactive_boot; then boot_ok=yes; else boot_ok=no; fi
     if check_ota_prefs; then ota_ok=yes; else ota_ok=no; fi
-    if [ "$profile_ok" = "yes" ] && [ "$bootctl_ok" = "yes" ] && [ "$bootctl_slot_ok" = "yes" ] && [ "$ota_ok" = "yes" ]; then
+    if [ "$profile_ok" = "yes" ] && [ "$bootctl_ok" = "yes" ] && [ "$bootctl_slot_ok" = "yes" ] && [ "$esp_ok" = "yes" ] && [ "$boot_ok" = "yes" ] && [ "$ota_ok" = "yes" ]; then
       audit_result=supported_ready
       blocked_reason=none
     else
@@ -316,12 +408,16 @@ audit() {
       [ "$profile_ok" = "yes" ] || blocked_reason="$blocked_reason,profile"
       [ "$bootctl_ok" = "yes" ] || blocked_reason="$blocked_reason,bootctl"
       [ "$bootctl_slot_ok" = "yes" ] || blocked_reason="$blocked_reason,slot"
+      [ "$esp_ok" = "yes" ] || blocked_reason="$blocked_reason,esp"
+      [ "$boot_ok" = "yes" ] || blocked_reason="$blocked_reason,boot"
       [ "$ota_ok" = "yes" ] || blocked_reason="$blocked_reason,ota"
       blocked_reason=${blocked_reason#,}
     fi
     say "audit.profile_ok=$profile_ok"
     say "audit.bootctl_ok=$bootctl_ok"
     say "audit.slot_consistent=$bootctl_slot_ok"
+    say "audit.esp_ok=$esp_ok"
+    say "audit.inactive_boot_ok=$boot_ok"
     say "audit.ota_idle=$ota_ok"
     say "audit.blocked_reason=$blocked_reason"
     say "audit.result=$audit_result"
