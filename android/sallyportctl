@@ -353,7 +353,7 @@ classify_inactive_boot() {
     return 1
   fi
   say "boot.inactive_slot=$inactive_suffix"
-  part="boot_${inactive_suffix}"
+  part="boot${inactive_suffix}"
   if [ ! -b "/dev/block/by-name/$part" ]; then
     say "boot.inactive_class=unavailable"
     boot_ok=no
