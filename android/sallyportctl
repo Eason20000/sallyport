@@ -429,6 +429,187 @@ audit() {
   log "audit result=$audit_result blocked=$blocked_reason profile=$profile_ok bootctl=$bootctl_ok slot=$bootctl_slot_ok ota=$ota_ok"
 }
 
+mount_esp_rw() {
+  esp_mnt="$DATA_DIR/mnt"
+  mkdir -p "$esp_mnt" 2>/dev/null || fail "cannot create esp mountpoint"
+  chmod 700 "$esp_mnt" 2>/dev/null || true
+  mount -t vfat -o rw,noatime /dev/block/by-name/esp "$esp_mnt" 2>/dev/null || fail "cannot mount esp rw"
+}
+
+umount_esp() {
+  if mountpoint -q "$DATA_DIR/mnt" 2>/dev/null; then
+    sync
+    umount "$DATA_DIR/mnt" || return 1
+  fi
+  return 0
+}
+
+restore_boot_from_backup() {
+  dd if="$backup_img" of="/dev/block/by-name/boot${inactive_suffix}" bs=4M 2>/dev/null || return 1
+  sync
+  rb=$(sha256sum "/dev/block/by-name/boot${inactive_suffix}" 2>/dev/null)
+  rb=${rb%% *}
+  [ "$rb" = "$backup_sum" ] || return 1
+  return 0
+}
+
+preflight_base() {
+  need_root
+  if check_profile >/dev/null 2>&1; then :; else fail "profile mismatch"; fi
+  inactive_slot=unknown
+  inactive_suffix=unknown
+  if check_bootctl >/dev/null 2>&1; then :; else fail "bootctl check failed"; fi
+  [ "$bootctl_slot_ok" = "yes" ] || fail "slot state not consistent"
+  if check_ota_prefs >/dev/null 2>&1; then :; else fail "ota busy or unknown"; fi
+}
+
+arm() {
+  need_root
+  [ "${2:-}" = "--confirm" ] || fail "arm requires --confirm"
+  preflight_base
+  if check_esp >/dev/null 2>&1; then :; else fail "esp read failed"; fi
+  if classify_inactive_boot >/dev/null 2>&1; then :; else fail "inactive boot classification failed"; fi
+  [ "$boot_class" = "stock-known" ] || fail "inactive boot class must be stock-known (got $boot_class)"
+  case "$inactive_slot" in 0|1) ;; *) fail "invalid inactive slot";; esac
+  case "$inactive_suffix" in
+    _a) EXPECTED_BOOT_STOCK_SHA=$KNOWN_STOCK_BOOT_A_SHA256 ;;
+    _b) EXPECTED_BOOT_STOCK_SHA=$KNOWN_STOCK_BOOT_B_SHA256 ;;
+    *) fail "invalid inactive suffix" ;;
+  esac
+  img="$DATA_DIR/images/mu-silicium-pagani.img"
+  [ -f "$img" ] || fail "missing Mu-Silicium image: $img"
+  img_size=$(wc -c < "$img" 2>/dev/null | tr -d ' ')
+  [ "$img_size" = "$EXPECTED_BOOT_SIZE" ] || fail "Mu-Silicium image size mismatch (got $img_size)"
+  img_sum=$(sha256sum "$img" 2>/dev/null)
+  img_sum=${img_sum%% *}
+  [ "$img_sum" = "$KNOWN_MU_SILICIUM_SHA256" ] || fail "Mu-Silicium image sha256 mismatch (got $img_sum)"
+  backup_dir="$DATA_DIR/backups"
+  mkdir -p "$backup_dir" 2>/dev/null || fail "cannot create backup dir"
+  chmod 700 "$backup_dir" 2>/dev/null || true
+  backup_img="$backup_dir/boot${inactive_suffix}.img"
+  backup_sha="$backup_dir/boot${inactive_suffix}.img.sha256"
+  boot_sha=$(sha256sum "/dev/block/by-name/boot${inactive_suffix}" 2>/dev/null)
+  boot_sha=${boot_sha%% *}
+  [ "$boot_sha" = "$EXPECTED_BOOT_STOCK_SHA" ] || fail "current inactive boot hash unexpected"
+  if [ -f "$backup_img" ]; then
+    [ -f "$backup_sha" ] || fail "existing backup sha file missing"
+    backup_sum=$(cat "$backup_sha" 2>/dev/null | tr -d ' \r\n')
+    actual=$(sha256sum "$backup_img" 2>/dev/null)
+    actual=${actual%% *}
+    [ "$backup_sum" = "$actual" ] || fail "existing backup sha mismatch"
+    [ "$backup_sum" = "$boot_sha" ] || fail "existing backup differs from current stock boot"
+  else
+    dd if="/dev/block/by-name/boot${inactive_suffix}" of="$backup_img" bs=4M 2>/dev/null || fail "backup dd failed"
+    sync
+    chmod 600 "$backup_img" 2>/dev/null || true
+    backup_sum=$(sha256sum "$backup_img" 2>/dev/null)
+    backup_sum=${backup_sum%% *}
+    [ "$backup_sum" = "$boot_sha" ] || fail "backup readback mismatch"
+    printf '%s\n' "$backup_sum" > "$backup_sha" || fail "cannot write backup sha"
+    chmod 600 "$backup_sha" 2>/dev/null || true
+    sync
+  fi
+  mount_esp_rw
+  trap 'umount_esp 2>/dev/null || true' EXIT INT TERM HUP
+  state_path="$esp_mnt/EFI/sallyport/state.env"
+  if [ -f "$state_path" ]; then
+    existing_state=""
+    while IFS='=' read -r k v || [ -n "${k:-}" ]; do
+      [ "$k" = "state" ] && { existing_state=$v; break; }
+    done < "$state_path"
+    existing_state=$(printf '%s' "$existing_state" | tr -d '\r\n')
+    case "$existing_state" in clean|booted) ;; *) fail "refusing arm: existing ESP state=$existing_state" ;; esac
+  fi
+  dd if="$img" of="/dev/block/by-name/boot${inactive_suffix}" bs=4M 2>/dev/null || {
+    restore_boot_from_backup || true
+    fail "write boot failed"
+  }
+  sync
+  readback=$(sha256sum "/dev/block/by-name/boot${inactive_suffix}" 2>/dev/null)
+  readback=${readback%% *}
+  if [ "$readback" != "$KNOWN_MU_SILICIUM_SHA256" ]; then
+    restore_boot_from_backup || true
+    fail "boot readback hash mismatch (got $readback)"
+  fi
+  mkdir -p "$esp_mnt/EFI/sallyport" 2>/dev/null || { restore_boot_from_backup || true; fail "cannot create ESP sallyport dir"; }
+  tmp="$esp_mnt/EFI/sallyport/.state.env.tmp.$$"
+  {
+    printf 'state=armed\n'
+    printf 'target_slot=%s\n' "${inactive_suffix#_}"
+    printf 'previous_active_slot=%s\n' "${current_suffix#_}"
+    printf 'expected_uefi_sha256=%s\n' "$KNOWN_MU_SILICIUM_SHA256"
+    printf 'armed_at=%s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || date 2>/dev/null || echo unknown)"
+    printf 'device_profile=%s\n' "$PROFILE_ID"
+  } > "$tmp" || { restore_boot_from_backup || true; fail "cannot stage ESP state"; }
+  sync
+  mv -f "$tmp" "$state_path" || { restore_boot_from_backup || true; fail "cannot rename ESP state"; }
+  sync
+  bootctl_get set-active-boot-slot "$inactive_slot"
+  if [ "$BG_RC" != "0" ]; then
+    restore_boot_from_backup || true
+    printf 'state=clean\n' > "$tmp" 2>/dev/null || true
+    sync; mv -f "$tmp" "$state_path" 2>/dev/null || true; sync
+    fail "set-active-boot-slot failed (boot restored)"
+  fi
+  bootctl_get get-active-boot-slot
+  if [ "$BG_OUT" != "$inactive_slot" ]; then
+    restore_boot_from_backup || true
+    printf 'state=clean\n' > "$tmp" 2>/dev/null || true
+    sync; mv -f "$tmp" "$state_path" 2>/dev/null || true; sync
+    fail "active slot verification failed (boot restored)"
+  fi
+  trap - EXIT INT TERM HUP
+  umount_esp || fail "esp unmount failed after arm"
+  say "arm.ok target_slot=${inactive_suffix#_} previous_active_slot=${current_suffix#_} image_sha256=$KNOWN_MU_SILICIUM_SHA256 backup=$backup_img"
+  log "arm ok target=${inactive_suffix#_} prev=${current_suffix#_} backup=$backup_img"
+}
+
+restore() {
+  need_root
+  [ "${2:-}" = "--confirm" ] || fail "restore requires --confirm"
+  preflight_base
+  if check_esp >/dev/null 2>&1; then :; else fail "esp read failed"; fi
+  if classify_inactive_boot >/dev/null 2>&1; then :; else fail "inactive boot classification failed"; fi
+  case "$inactive_slot" in 0|1) ;; *) fail "invalid inactive slot";; esac
+  case "$inactive_suffix" in
+    _a) EXPECTED_BOOT_STOCK_SHA=$KNOWN_STOCK_BOOT_A_SHA256 ;;
+    _b) EXPECTED_BOOT_STOCK_SHA=$KNOWN_STOCK_BOOT_B_SHA256 ;;
+    *) fail "invalid inactive suffix" ;;
+  esac
+  backup_dir="$DATA_DIR/backups"
+  backup_img="$backup_dir/boot${inactive_suffix}.img"
+  backup_sha="$backup_dir/boot${inactive_suffix}.img.sha256"
+  [ -f "$backup_img" ] || fail "missing backup image"
+  [ -f "$backup_sha" ] || fail "missing backup sha file"
+  backup_sum=$(cat "$backup_sha" 2>/dev/null | tr -d ' \r\n')
+  actual=$(sha256sum "$backup_img" 2>/dev/null)
+  actual=${actual%% *}
+  [ "$backup_sum" = "$actual" ] || fail "backup sha mismatch"
+  [ "$backup_sum" = "$EXPECTED_BOOT_STOCK_SHA" ] || fail "backup is not known stock image"
+  if [ "$boot_class" = "stock-known" ]; then
+    say "restore.ok target_slot=${inactive_suffix#_} already stock-known"
+    return 0
+  fi
+  [ "$boot_class" = "mu-silicium" ] || fail "refusing restore: inactive boot class=$boot_class"
+  mount_esp_rw
+  trap 'umount_esp 2>/dev/null || true' EXIT INT TERM HUP
+  dd if="$backup_img" of="/dev/block/by-name/boot${inactive_suffix}" bs=4M 2>/dev/null || fail "restore dd failed"
+  sync
+  readback=$(sha256sum "/dev/block/by-name/boot${inactive_suffix}" 2>/dev/null)
+  readback=${readback%% *}
+  [ "$readback" = "$backup_sum" ] || fail "restore readback mismatch (got $readback)"
+  mkdir -p "$esp_mnt/EFI/sallyport" 2>/dev/null || fail "cannot create ESP sallyport dir"
+  tmp="$esp_mnt/EFI/sallyport/.state.env.tmp.$$"
+  printf 'state=clean\n' > "$tmp" || fail "cannot write clean state"
+  sync
+  mv -f "$tmp" "$esp_mnt/EFI/sallyport/state.env" || fail "cannot replace state with clean"
+  sync
+  trap - EXIT INT TERM HUP
+  umount_esp || fail "esp unmount failed after restore"
+  say "restore.ok target_slot=${inactive_suffix#_} restored_sha256=$backup_sum"
+  log "restore ok target=${inactive_suffix#_} sha=$backup_sum"
+}
+
 case "${1:-status}" in
   version)
     say "sallyport 0.1.0-phase0"
@@ -440,9 +621,15 @@ case "${1:-status}" in
     need_root
     check_profile
     ;;
-  arm|restore|disarm)
+  arm)
+    arm "$@"
+    ;;
+  restore)
+    restore "$@"
+    ;;
+  disarm)
     need_root
-    say "SALLYPORT_STOP: $1 is disabled in Phase 0 read-only build (no partition writes)"
+    say "SALLYPORT_STOP: disarm is not implemented; use restore --confirm"
     exit 2
     ;;
   *)
