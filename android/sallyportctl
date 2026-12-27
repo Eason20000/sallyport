@@ -1,0 +1,195 @@
+#!/system/bin/sh
+# Sallyport Android companion - Phase 0 read-only audit.
+# No partition writes are implemented in this phase; arm/restore are refused.
+set -u
+
+PATH=/system/bin:/vendor/bin:/data/adb/ksu/bin:${PATH:-}
+MODDIR=${SALLYPORT_MODDIR:-$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)}
+DATA_DIR=${SALLYPORT_DATA_DIR:-/data/adb/sallyport}
+PROFILE_FILE=${SALLYPORT_PROFILE:-"$MODDIR/profiles/pagani-lineage-23.2.env"}
+BOOTCTL_BIN=${SALLYPORT_BOOTCTL:-"$MODDIR/bin/bootctl-aidl-arm64"}
+STATE_FILE="$DATA_DIR/status.env"
+LOG_FILE="$DATA_DIR/sallyport.log"
+
+say() { printf '%s\n' "$*"; }
+log() {
+  mkdir -p "$DATA_DIR" 2>/dev/null || true
+  ts=$(date -u +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || date 2>/dev/null || echo unknown)
+  printf '%s %s\n' "$ts" "$*" >> "$LOG_FILE" 2>/dev/null || true
+}
+fail() { say "SALLYPORT_ERROR: $*"; log "ERROR: $*"; exit 1; }
+need_root() {
+  uid=$(id -u 2>/dev/null || echo unknown)
+  [ "$uid" = "0" ] || fail "root required (uid=$uid)"
+}
+prop() { getprop "$1" 2>/dev/null | tr -d '\r\n'; }
+part_size() {
+  blockdev --getsize64 "/dev/block/by-name/$1" 2>/dev/null || echo unknown
+}
+
+load_profile() {
+  [ -r "$PROFILE_FILE" ] || fail "missing device profile: $PROFILE_FILE"
+  # The profile is a fixed local file shipped with the module; parse KEY=VALUE.
+  while IFS='=' read -r k v; do
+    case "$k" in ''|'#'*) continue;; esac
+    eval "$k=\$v"
+  done < "$PROFILE_FILE"
+}
+
+check_eq() {
+  name=$1 expected=$2 actual=$3
+  if [ "$expected" = "$actual" ]; then
+    say "check.$name=ok expected=$expected actual=$actual"
+    return 0
+  fi
+  say "check.$name=MISMATCH expected=$expected actual=$actual"
+  return 1
+}
+
+check_profile() {
+  load_profile
+  ok=1
+  say "profile.id=$PROFILE_ID"
+  check_eq product_device "$EXPECTED_PRODUCT_DEVICE" "$(prop ro.product.device)" || ok=0
+  check_eq product_model "$EXPECTED_PRODUCT_MODEL" "$(prop ro.product.model)" || ok=0
+  check_eq product_name "$EXPECTED_PRODUCT_NAME" "$(prop ro.product.name)" || ok=0
+  check_eq board "$EXPECTED_BOARD" "$(prop ro.product.board)" || ok=0
+  check_eq platform "$EXPECTED_PLATFORM" "$(prop ro.board.platform)" || ok=0
+  check_eq hardware "$EXPECTED_HARDWARE" "$(prop ro.boot.hardware)" || ok=0
+  check_eq ab_update "$EXPECTED_AB_UPDATE" "$(prop ro.build.ab_update)" || ok=0
+  check_eq android_release "$EXPECTED_ANDROID_RELEASE" "$(prop ro.build.version.release)" || ok=0
+  check_eq android_sdk "$EXPECTED_ANDROID_SDK" "$(prop ro.build.version.sdk)" || ok=0
+  check_eq lineage_build "$EXPECTED_LINEAGE_BUILD_VERSION" "$(prop ro.lineage.build.version)" || ok=0
+  check_eq verifiedbootstate "$EXPECTED_VERIFIEDBOOTSTATE" "$(prop ro.boot.verifiedbootstate)" || ok=0
+
+  for slot in a b; do
+    check_eq "boot_${slot}_size" "$EXPECTED_BOOT_SIZE" "$(part_size "boot_${slot}")" || ok=0
+    check_eq "vendor_boot_${slot}_size" "$EXPECTED_VENDOR_BOOT_SIZE" "$(part_size "vendor_boot_${slot}")" || ok=0
+    check_eq "init_boot_${slot}_size" "$EXPECTED_INIT_BOOT_SIZE" "$(part_size "init_boot_${slot}")" || ok=0
+    check_eq "dtbo_${slot}_size" "$EXPECTED_DTBO_SIZE" "$(part_size "dtbo_${slot}")" || ok=0
+    check_eq "pvmfw_${slot}_size" "$EXPECTED_PVMFW_SIZE" "$(part_size "pvmfw_${slot}")" || ok=0
+  done
+  check_eq esp_size "$EXPECTED_ESP_SIZE" "$(part_size esp)" || ok=0
+
+  if [ "$ok" = "1" ]; then
+    say "profile.match=yes"
+    return 0
+  fi
+  say "profile.match=no"
+  return 1
+}
+
+bootctl_available() {
+  [ -x "$BOOTCTL_BIN" ] || return 1
+  out=$("$BOOTCTL_BIN" hal-info 2>&1) || return 1
+  case "$out" in
+    *'android.hardware.boot@aidl::IBootControl'*) return 0;;
+    *) return 1;;
+  esac
+}
+
+check_bootctl() {
+  if ! bootctl_available; then
+    say "soname.bootctl=unavailable"
+    return 1
+  fi
+  say "soname.bootctl=ok"
+  say "bootctl.hal=$("$BOOTCTL_BIN" hal-info 2>/dev/null)"
+  say "bootctl.num_slots=$("$BOOTCTL_BIN" get-number-slots 2>/dev/null || echo error)"
+  cur=$("$BOOTCTL_BIN" get-current-slot 2>/dev/null || echo error)
+  act=$("$BOOTCTL_BIN" get-active-boot-slot 2>/dev/null || echo error)
+  merge=$("$BOOTCTL_BIN" get-snapshot-merge-status 2>/dev/null || echo error)
+  say "bootctl.current_slot=$cur"
+  say "bootctl.current_suffix=$(prop ro.boot.slot_suffix)"
+  say "bootctl.active_slot=$act"
+  say "bootctl.merge_status=$merge"
+  for slot in 0 1; do
+    suffix=$("$BOOTCTL_BIN" get-suffix "$slot" 2>/dev/null || echo error)
+    bootable=$("$BOOTCTL_BIN" is-slot-bootable "$slot" 2>/dev/null || echo error)
+    success=$("$BOOTCTL_BIN" is-slot-marked-successful "$slot" 2>/dev/null || echo error)
+    say "bootctl.slot.$slot.suffix=$suffix"
+    say "bootctl.slot.$slot.bootable=$bootable"
+    say "bootctl.slot.$slot.successful=$success"
+  done
+  return 0
+}
+
+check_ota_prefs() {
+  pref=/data/misc/update_engine/prefs
+  if [ ! -d "$pref" ]; then
+    say "ota.prefs=unavailable"
+    return 1
+  fi
+  busy=0
+  if [ -r "$pref/update-state-next-operation" ]; then
+    val=$(cat "$pref/update-state-next-operation" 2>/dev/null | tr -d ' \r\n')
+    say "ota.next_operation=$val"
+    case "$val" in -1|'') ;; *) busy=1;; esac
+  else
+    say "ota.next_operation=missing"
+  fi
+  for f in payload-attempt-number post-install-succeeded verity-written update-completed-on-boot-id; do
+    if [ -e "$pref/$f" ]; then
+      say "ota.marker.$f=present"
+      busy=1
+    fi
+  done
+  if [ "$busy" = "1" ]; then
+    say "ota.state=busy_or_unknown"
+    return 1
+  fi
+  say "ota.state=idle"
+  return 0
+}
+
+audit() {
+  need_root
+  mkdir -p "$DATA_DIR" 2>/dev/null || true
+  tmp="$DATA_DIR/.status.env.tmp"
+  :
+  {
+    say "sallyport.version=0.1.0-phase0"
+    say "sallyport.mode=read_only"
+    say "sallyport.timestamp=$(date -u +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || date 2>/dev/null || echo unknown)"
+    profile_ok=yes
+    check_profile || profile_ok=no
+    bootctl_ok=yes
+    check_bootctl || bootctl_ok=no
+    ota_ok=yes
+    check_ota_prefs || ota_ok=no
+    say "audit.profile_ok=$profile_ok"
+    say "audit.bootctl_ok=$bootctl_ok"
+    say "audit.ota_idle=$ota_ok"
+    if [ "$profile_ok" = "yes" ] && [ "$bootctl_ok" = "yes" ]; then
+      say "audit.result=supported_ready"
+    else
+      say "audit.result=unsupported_or_blocked"
+    fi
+  } > "$tmp"
+  mv "$tmp" "$STATE_FILE"
+  cat "$STATE_FILE"
+  log "audit result=$(grep '^audit.result=' "$STATE_FILE" | cut -d= -f2) profile=$profile_ok bootctl=$bootctl_ok ota=$ota_ok"
+}
+
+case "${1:-status}" in
+  version)
+    say "sallyport 0.1.0-phase0"
+    ;;
+  status|audit)
+    audit
+    ;;
+  profile)
+    need_root
+    check_profile
+    ;;
+  arm|restore|disarm)
+    need_root
+    say "SALLYPORT_STOP: $1 is disabled in Phase 0 read-only build (no partition writes)"
+    exit 2
+    ;;
+  *)
+    say "Usage: sallyportctl status|audit|profile|version"
+    say "Phase 0 is read-only; arm/restore are disabled."
+    exit 64
+    ;;
+esac

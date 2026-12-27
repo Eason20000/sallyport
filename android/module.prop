@@ -1,0 +1,6 @@
+id=sallyport
+name=Sallyport
+version=0.1.0-phase0
+versionCode=1
+author=Eason20000
+description=Guarded Android/UEFI boot-slot companion (pagani profile; Phase 0 read-only audit)
