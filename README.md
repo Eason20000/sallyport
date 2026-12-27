@@ -69,9 +69,12 @@ it restores the previous Android active slot with qbootctl.
 fixed by linux-msm/qbootctl PR #7 (switching back from `_a` to `_b` left the
 real partition type GUID on `_a` and the inactive placeholder
 `77036CD4-03D5-42BB-8ED1-37E5A88BAA34` on `_b`). The NixOS module applies
-`nixos/qbootctl-pr7.patch` locally via `pkgs.qbootctl.overrideAttrs` and adds
-OnePlus `oplus_sec_a/b` to the swap list. Do not use unpatched qbootctl 0.2.2
-for A -> B slot restoration.
+`nixos/qbootctl-pr7.patch` plus `nixos/qbootctl-pagani.patch` locally via
+`pkgs.qbootctl.overrideAttrs`. The pagani follow-up patch covers the additional
+partitions swapped by OnePlus/Android bootctl (`oplus_sec`, `recovery`,
+`uefi`, `pvmfw`, etc.), swaps both-real GUID pairs on real slot changes, and
+skips non-existent/mismatched partition pairs instead of aborting. Do not use
+unpatched qbootctl 0.2.2 for A -> B slot restoration.
 
 ## Non-goals (Phase 0)
 

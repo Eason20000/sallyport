@@ -6,13 +6,10 @@ let
   # the real GUID to the requested slot. Apply upstream PR #7 in-place so the
   # fix is local to Sallyport and does not alter other packages/devices.
   qbootctl = pkgs.qbootctl.overrideAttrs (old: {
-    patches = (old.patches or [ ]) ++ [ ./qbootctl-pr7.patch ];
-    # OnePlus/LineageOS bootctl swaps oplus_sec_a/b too; include it so a
-    # future A -> B restore moves its real GUID back to slot b as well.
-    postPatch = (old.postPatch or "") + ''
-      substituteInPlace gpt-utils.h \
-        --replace-fail '"uefisecapp_a", "vendor_boot_a"' '"uefisecapp_a", "oplus_sec_a", "vendor_boot_a"'
-    '';
+    patches = (old.patches or [ ]) ++ [
+      ./qbootctl-pr7.patch
+      ./qbootctl-pagani.patch
+    ];
   });
   sallyportBoot = pkgs.writeShellScript "sallyport-boot" ''
     export PATH="${lib.makeBinPath [ pkgs.coreutils ]}:''${PATH:-/run/current-system/sw/bin}"

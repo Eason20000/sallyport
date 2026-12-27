@@ -1,0 +1,101 @@
+diff --git a/bootctrl_impl.c b/bootctrl_impl.c
+index 1139a73..fc7822e 100644
+--- a/bootctrl_impl.c
++++ b/bootctrl_impl.c
+@@ -534,8 +534,11 @@ static int boot_ctl_set_active_slot_for_partitions(struct gpt_disk *disk,
+ 
+ 		buf[strlen(buf) - 1] = 'b';
+ 		if (stat(buf, &st)) {
+-			fprintf(stderr, "Partition %s does not exist\n", buf);
+-			return -1;
++			if (!strcmp(slotA, "boot_a") || !strcmp(slotA, "dtbo_a")) {
++				fprintf(stderr, "Partition %s does not exist\n", buf);
++				return -1;
++			}
++			continue;
+ 		}
+ 
+ 		// Get the disk containing this partition. This only
+@@ -551,10 +554,11 @@ static int boot_ctl_set_active_slot_for_partitions(struct gpt_disk *disk,
+ 		pentryB = gpt_disk_get_pentry(disk, slotB, PRIMARY_GPT);
+ 		pentryB_bak = gpt_disk_get_pentry(disk, slotB, SECONDARY_GPT);
+ 		if (!pentryA || !pentryA_bak || !pentryB || !pentryB_bak) {
+-			// None of these should be NULL since we have already
+-			// checked for A & B versions earlier.
+-			fprintf(stderr, "Slot pentries for %s not found.\n", slotA);
+-			return -1;
++			if (!strcmp(slotA, "boot_a") || !strcmp(slotA, "dtbo_a")) {
++				fprintf(stderr, "Slot pentries for %s not found.\n", slotA);
++				return -1;
++			}
++			continue;
+ 		}
+ 		LOGD("\tAB attr (A): 0x%x (backup: 0x%x)\n", *(uint16_t *)(pentryA + AB_FLAG_OFFSET),
+ 		     *(uint16_t *)(pentryA_bak + AB_FLAG_OFFSET));
+@@ -562,25 +566,35 @@ static int boot_ctl_set_active_slot_for_partitions(struct gpt_disk *disk,
+ 		     *(uint16_t *)(pentryB_bak + AB_FLAG_OFFSET));
+ 		// Qualcomm boot firmware finds the active copy of a partition by
+ 		// its type GUID: the active copy carries the real GUID, the
+-		// inactive copy carries AB_INACTIVE_GUID. Decide which GUID is
+-		// real from the GUIDs themselves (the active flags can disagree
+-		// with them), then give the real GUID to the requested slot.
++		// inactive copy carries AB_INACTIVE_GUID. OnePlus/Android
++		// bootctl also swaps pairs where both slots carry distinct real
++		// GUIDs (e.g. uefi/pvmfw/recovery), so on a real slot change swap
++		// A/B and move placeholder/real pairs to the requested slot.
+ 		if (memcmp(pentryA, pentryA_bak, TYPE_GUID_SIZE) ||
+ 		    memcmp(pentryB, pentryB_bak, TYPE_GUID_SIZE)) {
+ 			fprintf(stderr, "%s: primary and backup GPT disagree, aborting\n", slotA);
+ 			return -1;
+ 		}
++		bool a_active = get_partition_attribute(disk, slotA, ATTR_SLOT_ACTIVE) == 1;
++		bool b_active = get_partition_attribute(disk, slotB, ATTR_SLOT_ACTIVE) == 1;
++		if (!a_active && !b_active) {
++			fprintf(stderr, "Both A & B are inactive..Aborting\n");
++			return -1;
++		}
++		bool switching = (slot == 0 && b_active && !a_active) ||
++				 (slot == 1 && a_active && !b_active);
+ 		bool a_ph = !memcmp(pentryA, ab_inactive_guid, TYPE_GUID_SIZE);
+ 		bool b_ph = !memcmp(pentryB, ab_inactive_guid, TYPE_GUID_SIZE);
+-		if (a_ph == b_ph) {
+-			// Same GUID on both, or two distinct real GUIDs:
+-			// nothing to swap, only update the flags.
+-			memcpy(active_guid, pentryA, TYPE_GUID_SIZE);
+-			memcpy(inactive_guid, pentryB, TYPE_GUID_SIZE);
+-		} else {
++		if (a_ph != b_ph) {
+ 			const uint8_t *real = a_ph ? pentryB : pentryA;
+ 			memcpy(active_guid, slot == 0 ? real : ab_inactive_guid, TYPE_GUID_SIZE);
+ 			memcpy(inactive_guid, slot == 1 ? real : ab_inactive_guid, TYPE_GUID_SIZE);
++		} else if (switching && memcmp(pentryA, pentryB, TYPE_GUID_SIZE)) {
++			memcpy(active_guid, pentryB, TYPE_GUID_SIZE);
++			memcpy(inactive_guid, pentryA, TYPE_GUID_SIZE);
++		} else {
++			memcpy(active_guid, pentryA, TYPE_GUID_SIZE);
++			memcpy(inactive_guid, pentryB, TYPE_GUID_SIZE);
+ 		}
+ 		// active_guid now holds A's new GUID and inactive_guid B's.
+ 		int a_state = slot == 0 ? SLOT_ACTIVE : SLOT_INACTIVE;
+diff --git a/gpt-utils.h b/gpt-utils.h
+index def530a..f543746 100644
+--- a/gpt-utils.h
++++ b/gpt-utils.h
+@@ -78,12 +78,13 @@ extern "C" {
+ // *which* XBL partition is active is determined via the UFS bBootLunEn field
+ // as it needs to be handled by PBL
+ #define PTN_SWAP_LIST \
+-	"abl_a", "aop_a", "apdp_a", "cmnlib_a", "cmnlib64_a", "devcfg_a", "dtbo_a", \
++	"abl_a", "aop_a", "aop_config_a", "apdp_a", "cmnlib_a", "cmnlib64_a", "devcfg_a", "dtbo_a", \
+ 	"hyp_a", "keymaster_a", "msadp_a", "qupfw_a", "storsec_a", "tz_a", \
+ 	"vbmeta_a", "vbmeta_system_a", \
+-	"bluetooth_a", "cpucp_a", "dsp_a", "featenabler_a", "imagefv_a", \
+-	"mdtp_a", "mdtpsecapp_a", "multiimgoem_a", "qweslicstore_a", "shrm_a", \
+-	"uefisecapp_a", "vendor_boot_a"
++	"bluetooth_a", "cpucp_a", "cpucp_dtb_a", "dsp_a", "featenabler_a", "imagefv_a", \
++	"pdp_a", "pdp_cdb_a", "pvmfw_a", "qweslicstore_a", "recovery_a", "shrm_a", \
++	"soccp_dcd_a", "soccp_debug_a", "splash_a", "uefi_a", "uefisecapp_a", \
++	"vendor_boot_a", "vm-bootsys_a", "xbl_ramdump_a", "oplus_sec_a"
+ 
+ static const char g_all_ptns[][MAX_GPT_NAME_SIZE + 1] = {
+ 	PTN_SWAP_LIST, "boot_a", "system_a",
