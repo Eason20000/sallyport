@@ -182,7 +182,7 @@ bootctl_bool_get() {
 
 check_bootctl() {
   bootctl_ok=1
-  bootctl_slot_ok=1
+  slot_ok=1
   if [ ! -x "$BOOTCTL_BIN" ]; then
     say "soname.bootctl=unavailable"
     bootctl_slot_ok=no
@@ -244,21 +244,21 @@ check_bootctl() {
     fi
   done
 
-  [ "$bootctl_ok" = "1" ] || bootctl_slot_ok=no
+  [ "$bootctl_ok" = "1" ] || slot_ok=0
   if [ "$bootctl_ok" = "1" ]; then
-    [ "$current_slot" = "$active_slot" ] || bootctl_slot_ok=no
-    [ "$merge_status" = "none" ] || bootctl_slot_ok=no
+    [ "$current_slot" = "$active_slot" ] || slot_ok=0
+    [ "$merge_status" = "none" ] || slot_ok=0
     if [ "$current_slot" = "0" ]; then
-      [ "$current_suffix" = "$suffix0" ] || bootctl_slot_ok=no
-      [ "$boot0" = "1" ] && [ "$succ0" = "1" ] || bootctl_slot_ok=no
+      [ "$current_suffix" = "$suffix0" ] || slot_ok=0
+      [ "$boot0" = "1" ] && [ "$succ0" = "1" ] || slot_ok=0
     elif [ "$current_slot" = "1" ]; then
-      [ "$current_suffix" = "$suffix1" ] || bootctl_slot_ok=no
-      [ "$boot1" = "1" ] && [ "$succ1" = "1" ] || bootctl_slot_ok=no
+      [ "$current_suffix" = "$suffix1" ] || slot_ok=0
+      [ "$boot1" = "1" ] && [ "$succ1" = "1" ] || slot_ok=0
     else
-      bootctl_slot_ok=no
+      slot_ok=0
     fi
   fi
-  say "audit.slot_consistent=$bootctl_slot_ok"
+  if [ "$slot_ok" = "1" ]; then bootctl_slot_ok=yes; else bootctl_slot_ok=no; fi
   [ "$bootctl_ok" = "1" ]
 }
 
