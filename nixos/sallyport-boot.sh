@@ -1,6 +1,6 @@
-# NixOS side of Sallyport: boot success handshake (Phase 0, no block-device writes).
-# Reads /boot/EFI/sallyport/state.env; if armed, records boot success on ESP.
-# Slot restoration (qbootctl) is intentionally not implemented in Phase 0.
+# NixOS side of Sallyport: boot success handshake.
+# Reads /boot/EFI/sallyport/state.env; if armed, records boot success on ESP
+# and restores the previous Android active slot via patched qbootctl when enabled.
 
 set -eu
 
@@ -52,9 +52,6 @@ while IFS='=' read -r k v || [ -n "${k:-}" ]; do
       esac
       ;;
     *)
-      if [ "$k" = "state" ] || [ -z "$k" ]; then
-        :
-      fi
       # Unknown keys are only rejected when the file claims to be armed;
       # booted/clean files may contain nixos_* fields from a handshake.
       unknown=1
@@ -86,7 +83,7 @@ if [ "${#expected_uefi_sha256}" -ne 64 ]; then
   fail_log "armed state has invalid expected_uefi_sha256 length"
 fi
 
-slot_restore_result=pending_phase1
+slot_restore_result=disabled
 slot_restore_rc=0
 if [ "${SALLYPORT_RESTORE_SLOT:-0}" = "1" ]; then
   if [ -z "${SALLYPORT_QBOOTCTL:-}" ] || [ ! -x "$SALLYPORT_QBOOTCTL" ]; then

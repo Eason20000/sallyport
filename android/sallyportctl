@@ -1,6 +1,6 @@
 #!/system/bin/sh
-# Sallyport Android companion - Phase 0 read-only audit.
-# No partition writes are implemented in this phase; arm/restore are refused.
+# Sallyport Android companion - guarded Android/UEFI boot-slot switching.
+# Audits are read-only; arm/rearm/restore require --confirm and strict checks.
 set -u
 umask 077
 
@@ -389,8 +389,8 @@ audit() {
   tmp="$DATA_DIR/.status.env.tmp.$$"
   trap 'rm -f "$tmp"' EXIT INT TERM HUP
   {
-    say "sallyport.version=0.1.0-phase0"
-    say "sallyport.mode=read_only"
+    say "sallyport.version=0.2.0"
+    say "sallyport.mode=guarded"
     say "sallyport.timestamp=$(date -u +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || date 2>/dev/null || echo unknown)"
     if check_profile; then profile_ok=yes; else profile_ok=no; fi
     inactive_slot=unknown
@@ -691,7 +691,7 @@ restore() {
 
 case "${1:-status}" in
   version)
-    say "sallyport 0.1.0-phase0"
+    say "sallyport 0.2.0"
     ;;
   status|audit)
     audit

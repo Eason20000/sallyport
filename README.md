@@ -1,42 +1,54 @@
 # Sallyport
 
-Guarded Android/UEFI boot-slot companion. Phase 0 is **read-only audit** and
-is intentionally unable to write any Android partition.
+Guarded Android/UEFI boot-slot companion. It keeps the active Android `_b`
+slot intact while allowing an explicit, guarded switch to the inactive `boot_a`
+slot carrying Mu-Silicium UEFI for a NixOS boot, then handshakes back to
+Android on the ESP.
 
 ## Why
 
 NixOS on pagani is booted through Mu-Silicium UEFI + systemd-boot from the ESP,
 while LineageOS stays on the active `_b` A/B slot. Recovery-based persistence
-is blocked by `pvmfw` (testlog 5.202). Sallyport is designed to eventually
-stage a UEFI boot image into the **inactive** boot slot on explicit user
-request, and restore stock state before any OTA can be affected.
+is blocked by `pvmfw` (pagani testlog 5.202). Sallyport stages Mu-Silicium into
+the **inactive** boot slot only on explicit user request, records the handshake
+on the ESP, restores the Android active slot with a patched qbootctl, and can
+restore stock `boot_a` and clean ESP state before any OTA is affected.
 
 ## Components
 
 - `android/` — KernelSU module `sallyport` (`sallyportctl`, `service.sh`,
   `module.prop`, device profiles).
 - `nixos/` — NixOS oneshot `sallyport-boot.service` for ESP boot-success
-  handshake.
+  handshake and patched qbootctl slot restoration.
 - `bootctl/` — pinned AOSP `bootctl` sources/patch and prebuilt AArch64 AIDL
-  binary used for slot HAL read-only checks.
+  binary used for slot HAL queries.
 
-## Safety rules for Phase 0
+## Safety model
 
-- Only read-only HAL commands are called (`hal-info`, `get-*`,
-  `is-slot-*`); `arm`/`restore` are refused by `sallyportctl`.
-- Device profile allowlist (`profiles/pagani-lineage-23.2.env`) checks exact
-  device/model/board/SDK/Lineage version/build incremental/fingerprint/
-  verified-boot-state and partition sizes; mismatches report
-  `unsupported_or_blocked` with `audit.blocked_reason`.
+- Every operation starts with a strict device profile allowlist
+  (`profiles/pagani-lineage-23.2.env`): exact device/model/board/SDK/Lineage
+  version/build incremental/fingerprint/verified-boot-state and partition
+  sizes; mismatches report `unsupported_or_blocked` with
+  `audit.blocked_reason`.
 - `audit.result=supported_ready` requires profile match + valid HAL queries +
   active/current slot consistency + merge `none` + active slot
-  bootable/successful + OTA prefs idle.
-- No writes to boot/vendor_boot/init_boot/dtbo/pvmfw/GPT/misc/vbmeta/firmware.
+  bootable/successful + OTA prefs idle + readable ESP + recognized inactive
+  boot class.
+- Writes are explicit and guarded:
+  - `arm --confirm`: requires inactive boot `stock-known`; backs it up, writes
+    zero-padded Mu-Silicium, verifies full readback, writes ESP
+    `state=armed`, switches active slot.
+  - `rearm --confirm`: requires inactive boot already matches the known
+    Mu-Silicium hash and the stock backup is intact; updates only ESP
+    `state.env=armed` and switches active slot — **no boot partition write**.
+  - `restore --confirm`: writes back the verified stock backup, verifies full
+    readback, sets ESP `state=clean`. Does not change the active slot.
+- No writes to `vendor_boot`, `init_boot`, `dtbo`, `pvmfw`, GPT, `misc`,
+  `vbmeta`, firmware/ARB, or recovery. The active Android slot remains `_b`
+  outside the explicit armed window.
 - Audit output is kept under `/data/adb/sallyport/status.env` and logs only.
-- Phase 0 does **not** mount/read ESP, classify inactive boot images, backup
-  boot or implement arm/restore; those are Phase 1 gates.
-- For temporary local tests, path overrides require
-  `SALLYPORT_DEV_OVERRIDE=1`; installed module runs ignore override env vars.
+- Installed modules ignore path override environment variables; temporary
+  local staging requires `SALLYPORT_DEV_OVERRIDE=1`.
 
 ## Build
 
@@ -46,15 +58,8 @@ nix flake check
 ```
 
 Install the zip as a KernelSU module, then run `su -c 'sh /data/adb/modules/sallyport/sallyportctl audit'`.
-The module's `service.sh` performs the same read-only audit after
+The module's `service.sh` performs the read-only audit after
 `sys.boot_completed=1`.
-
-After the first `arm --confirm` has written Mu-Silicium to inactive `boot_a`,
-subsequent entries from Android can use `rearm --confirm`: it verifies the
-inactive boot partition still matches the known Mu-Silicium hash and that the
-stock backup is intact, updates only the ESP `state.env` to `armed`, and
-switches the active slot without writing `boot_a`. `restore --confirm`
-remains the way to return `boot_a` to stock and ESP state to clean.
 
 For temporary local staging tests (not installed module):
 
@@ -83,8 +88,9 @@ partitions swapped by OnePlus/Android bootctl (`oplus_sec`, `recovery`,
 skips non-existent/mismatched partition pairs instead of aborting. Do not use
 unpatched qbootctl 0.2.2 for A -> B slot restoration.
 
-## Non-goals (Phase 0)
+## Non-goals
 
-- No boot slot switching, boot image backup/flashing, or slot restoration.
-- No mutations to `vbmeta`, `misc`, GPT, firmware/ARB, recovery, pvmfw.
 - No support for devices outside the pagani profile.
+- No mutations to `vbmeta`, `misc`, GPT, firmware/ARB, recovery, `pvmfw`, or
+  the active Android boot slot content.
+- No kexec or Android-kernel-loading path.

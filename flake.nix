@@ -1,5 +1,5 @@
 {
-  description = "Sallyport: guarded Android/UEFI boot-slot companion (Phase 0 read-only skeleton)";
+  description = "Sallyport: guarded Android/UEFI boot-slot companion";
 
   inputs.nixpkgs.url = "github:NixOS/nixpkgs/cdaea047fcab9e534ffff5011e32872ec500665d";
 
@@ -11,7 +11,7 @@
         "aarch64-linux"
       ];
       forAllSystems = f: nixpkgs.lib.genAttrs systems (system: f (import nixpkgs { inherit system; }));
-      version = "0.1.0-phase0";
+      version = "0.2.0";
     in
     {
       packages = forAllSystems (

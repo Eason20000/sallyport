@@ -51,10 +51,11 @@ All bootctl command parsing and HAL calls are unchanged.
 - file: ELF64 AArch64 DYN; NEEDED `libc++.so`, `libboot_control_client.so`,
   `libm.so`, `libdl.so`, `libc.so`.
 
-The same binary passed read-only HAL checks on the pagani LineageOS `_b` boot
+The same binary passed HAL checks on the pagani LineageOS `_b` boot
 (2026-12-27, testlog 5.204): `hal-info` -> AIDL IBootControl, slots=2,
 current=1, active=1, merge=none, suffix _a/_b.
 
 Long term this artifact should be produced by adding `bootctl` to a
 LineageOS/robotnix `PRODUCT_PACKAGES` build and pinned by hash here; the
-current prebuilt is the Phase 0 bootstrap artifact.
+current prebuilt is a bootstrap artifact used by both audit and guarded
+slot-switching paths.

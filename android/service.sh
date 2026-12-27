@@ -1,6 +1,6 @@
 #!/system/bin/sh
 # KernelSU late_start service: perform one read-only audit after Android boot.
-# Never writes boot/slot/misc/GPT partitions.
+# The service itself never writes boot/slot/misc/GPT partitions.
 set -u
 umask 077
 PATH=/system/bin:/vendor/bin:/data/adb/ksu/bin:${PATH:-}
