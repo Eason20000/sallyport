@@ -88,25 +88,36 @@ bootctl_available() {
   esac
 }
 
+# Capture stdout even when bootctl uses non-zero exit for a false boolean
+# (is-slot-bootable / is-slot-marked-successful print 0/1 and return 70 for 0).
+bootctl_get() {
+  bg_out=$("$BOOTCTL_BIN" "$@" 2>/dev/null)
+  if [ -n "$bg_out" ]; then
+    printf '%s\n' "$bg_out"
+  else
+    printf 'error\n'
+  fi
+}
+
 check_bootctl() {
   if ! bootctl_available; then
     say "soname.bootctl=unavailable"
     return 1
   fi
   say "soname.bootctl=ok"
-  say "bootctl.hal=$("$BOOTCTL_BIN" hal-info 2>/dev/null)"
-  say "bootctl.num_slots=$("$BOOTCTL_BIN" get-number-slots 2>/dev/null || echo error)"
-  cur=$("$BOOTCTL_BIN" get-current-slot 2>/dev/null || echo error)
-  act=$("$BOOTCTL_BIN" get-active-boot-slot 2>/dev/null || echo error)
-  merge=$("$BOOTCTL_BIN" get-snapshot-merge-status 2>/dev/null || echo error)
+  say "bootctl.hal=$(bootctl_get hal-info)"
+  say "bootctl.num_slots=$(bootctl_get get-number-slots)"
+  cur=$(bootctl_get get-current-slot)
+  act=$(bootctl_get get-active-boot-slot)
+  merge=$(bootctl_get get-snapshot-merge-status)
   say "bootctl.current_slot=$cur"
   say "bootctl.current_suffix=$(prop ro.boot.slot_suffix)"
   say "bootctl.active_slot=$act"
   say "bootctl.merge_status=$merge"
   for slot in 0 1; do
-    suffix=$("$BOOTCTL_BIN" get-suffix "$slot" 2>/dev/null || echo error)
-    bootable=$("$BOOTCTL_BIN" is-slot-bootable "$slot" 2>/dev/null || echo error)
-    success=$("$BOOTCTL_BIN" is-slot-marked-successful "$slot" 2>/dev/null || echo error)
+    suffix=$(bootctl_get get-suffix "$slot")
+    bootable=$(bootctl_get is-slot-bootable "$slot")
+    success=$(bootctl_get is-slot-marked-successful "$slot")
     say "bootctl.slot.$slot.suffix=$suffix"
     say "bootctl.slot.$slot.bootable=$bootable"
     say "bootctl.slot.$slot.successful=$success"
