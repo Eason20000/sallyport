@@ -1,5 +1,5 @@
---- /tmp/opencode/bootctl-src.tmp	2026-12-27 22:51:30.843833186 +0800
-+++ /tmp/opencode/sallyport-build/src/bootctl.cpp	2026-12-27 22:52:47.923837945 +0800
+--- a/bootctl.cpp	2026-12-27 22:51:30.843833186 +0800
++++ b/bootctl.cpp	2026-12-27 22:52:47.923837945 +0800
 @@ -18,10 +18,8 @@
  #include <sstream>
  

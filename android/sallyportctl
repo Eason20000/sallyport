@@ -2,12 +2,24 @@
 # Sallyport Android companion - Phase 0 read-only audit.
 # No partition writes are implemented in this phase; arm/restore are refused.
 set -u
+umask 077
 
 PATH=/system/bin:/vendor/bin:/data/adb/ksu/bin:${PATH:-}
-MODDIR=${SALLYPORT_MODDIR:-$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)}
-DATA_DIR=${SALLYPORT_DATA_DIR:-/data/adb/sallyport}
-PROFILE_FILE=${SALLYPORT_PROFILE:-"$MODDIR/profiles/pagani-lineage-23.2.env"}
-BOOTCTL_BIN=${SALLYPORT_BOOTCTL:-"$MODDIR/bin/bootctl-aidl-arm64"}
+case "$0" in
+  */*) SELF_DIR=${0%/*} ;;
+  *) SELF_DIR=$(pwd) ;;
+esac
+if [ "${SALLYPORT_DEV_OVERRIDE:-0}" = "1" ]; then
+  MODDIR=${SALLYPORT_MODDIR:-$SELF_DIR}
+  DATA_DIR=${SALLYPORT_DATA_DIR:-/data/adb/sallyport}
+  PROFILE_FILE=${SALLYPORT_PROFILE:-"$MODDIR/profiles/pagani-lineage-23.2.env"}
+  BOOTCTL_BIN=${SALLYPORT_BOOTCTL:-"$MODDIR/bin/bootctl-aidl-arm64"}
+else
+  MODDIR=$SELF_DIR
+  DATA_DIR=/data/adb/sallyport
+  PROFILE_FILE="$MODDIR/profiles/pagani-lineage-23.2.env"
+  BOOTCTL_BIN="$MODDIR/bin/bootctl-aidl-arm64"
+fi
 STATE_FILE="$DATA_DIR/status.env"
 LOG_FILE="$DATA_DIR/sallyport.log"
 
@@ -27,13 +39,70 @@ part_size() {
   blockdev --getsize64 "/dev/block/by-name/$1" 2>/dev/null || echo unknown
 }
 
+# Initialize all profile fields so missing keys never inherit caller env or
+# abort under `set -u`.
+PROFILE_ID=__missing__
+EXPECTED_PRODUCT_DEVICE=__missing__
+EXPECTED_PRODUCT_MODEL=__missing__
+EXPECTED_PRODUCT_NAME=__missing__
+EXPECTED_BOARD=__missing__
+EXPECTED_PLATFORM=__missing__
+EXPECTED_HARDWARE=__missing__
+EXPECTED_AB_UPDATE=__missing__
+EXPECTED_ANDROID_RELEASE=__missing__
+EXPECTED_ANDROID_SDK=__missing__
+EXPECTED_CPU_ABI=__missing__
+EXPECTED_LINEAGE_BUILD_VERSION=__missing__
+EXPECTED_LINEAGE_VERSION=__missing__
+EXPECTED_BUILD_INCREMENTAL=__missing__
+EXPECTED_BUILD_FINGERPRINT=__missing__
+EXPECTED_VERIFIEDBOOTSTATE=__missing__
+EXPECTED_BOOT_SIZE=__missing__
+EXPECTED_VENDOR_BOOT_SIZE=__missing__
+EXPECTED_INIT_BOOT_SIZE=__missing__
+EXPECTED_DTBO_SIZE=__missing__
+EXPECTED_PVMFW_SIZE=__missing__
+EXPECTED_ESP_SIZE=__missing__
+
 load_profile() {
-  [ -r "$PROFILE_FILE" ] || fail "missing device profile: $PROFILE_FILE"
-  # The profile is a fixed local file shipped with the module; parse KEY=VALUE.
-  while IFS='=' read -r k v; do
+  if [ ! -f "$PROFILE_FILE" ] || [ -L "$PROFILE_FILE" ] || [ ! -r "$PROFILE_FILE" ]; then
+    say "profile.error=missing_or_invalid_file"
+    return 1
+  fi
+  cr=$(printf '\r')
+  seen=" "
+  while IFS='=' read -r k v || [ -n "${k:-}" ]; do
     case "$k" in ''|'#'*) continue;; esac
-    eval "$k=\$v"
+    case " $seen " in *" $k "*) say "profile.error=duplicate_key:$k"; return 1;; esac
+    seen="$seen$k "
+    case "$v" in *"$cr"*) say "profile.error=cr_in_file"; return 1;; esac
+    case "$k" in
+      PROFILE_ID) PROFILE_ID=$v ;;
+      EXPECTED_PRODUCT_DEVICE) EXPECTED_PRODUCT_DEVICE=$v ;;
+      EXPECTED_PRODUCT_MODEL) EXPECTED_PRODUCT_MODEL=$v ;;
+      EXPECTED_PRODUCT_NAME) EXPECTED_PRODUCT_NAME=$v ;;
+      EXPECTED_BOARD) EXPECTED_BOARD=$v ;;
+      EXPECTED_PLATFORM) EXPECTED_PLATFORM=$v ;;
+      EXPECTED_HARDWARE) EXPECTED_HARDWARE=$v ;;
+      EXPECTED_AB_UPDATE) EXPECTED_AB_UPDATE=$v ;;
+      EXPECTED_ANDROID_RELEASE) EXPECTED_ANDROID_RELEASE=$v ;;
+      EXPECTED_ANDROID_SDK) EXPECTED_ANDROID_SDK=$v ;;
+      EXPECTED_CPU_ABI) EXPECTED_CPU_ABI=$v ;;
+      EXPECTED_LINEAGE_BUILD_VERSION) EXPECTED_LINEAGE_BUILD_VERSION=$v ;;
+      EXPECTED_LINEAGE_VERSION) EXPECTED_LINEAGE_VERSION=$v ;;
+      EXPECTED_BUILD_INCREMENTAL) EXPECTED_BUILD_INCREMENTAL=$v ;;
+      EXPECTED_BUILD_FINGERPRINT) EXPECTED_BUILD_FINGERPRINT=$v ;;
+      EXPECTED_VERIFIEDBOOTSTATE) EXPECTED_VERIFIEDBOOTSTATE=$v ;;
+      EXPECTED_BOOT_SIZE) EXPECTED_BOOT_SIZE=$v ;;
+      EXPECTED_VENDOR_BOOT_SIZE) EXPECTED_VENDOR_BOOT_SIZE=$v ;;
+      EXPECTED_INIT_BOOT_SIZE) EXPECTED_INIT_BOOT_SIZE=$v ;;
+      EXPECTED_DTBO_SIZE) EXPECTED_DTBO_SIZE=$v ;;
+      EXPECTED_PVMFW_SIZE) EXPECTED_PVMFW_SIZE=$v ;;
+      EXPECTED_ESP_SIZE) EXPECTED_ESP_SIZE=$v ;;
+      *) say "profile.error=unknown_key:$k"; return 1 ;;
+    esac
   done < "$PROFILE_FILE"
+  return 0
 }
 
 check_eq() {
@@ -47,7 +116,7 @@ check_eq() {
 }
 
 check_profile() {
-  load_profile
+  load_profile || { say "profile.match=no"; return 1; }
   ok=1
   say "profile.id=$PROFILE_ID"
   check_eq product_device "$EXPECTED_PRODUCT_DEVICE" "$(prop ro.product.device)" || ok=0
@@ -59,7 +128,11 @@ check_profile() {
   check_eq ab_update "$EXPECTED_AB_UPDATE" "$(prop ro.build.ab_update)" || ok=0
   check_eq android_release "$EXPECTED_ANDROID_RELEASE" "$(prop ro.build.version.release)" || ok=0
   check_eq android_sdk "$EXPECTED_ANDROID_SDK" "$(prop ro.build.version.sdk)" || ok=0
+  check_eq cpu_abi "$EXPECTED_CPU_ABI" "$(prop ro.product.cpu.abi)" || ok=0
   check_eq lineage_build "$EXPECTED_LINEAGE_BUILD_VERSION" "$(prop ro.lineage.build.version)" || ok=0
+  check_eq lineage_version "$EXPECTED_LINEAGE_VERSION" "$(prop ro.lineage.version)" || ok=0
+  check_eq build_incremental "$EXPECTED_BUILD_INCREMENTAL" "$(prop ro.build.version.incremental)" || ok=0
+  check_eq build_fingerprint "$EXPECTED_BUILD_FINGERPRINT" "$(prop ro.build.fingerprint)" || ok=0
   check_eq verifiedbootstate "$EXPECTED_VERIFIEDBOOTSTATE" "$(prop ro.boot.verifiedbootstate)" || ok=0
 
   for slot in a b; do
@@ -70,6 +143,12 @@ check_profile() {
     check_eq "pvmfw_${slot}_size" "$EXPECTED_PVMFW_SIZE" "$(part_size "pvmfw_${slot}")" || ok=0
   done
   check_eq esp_size "$EXPECTED_ESP_SIZE" "$(part_size esp)" || ok=0
+  if [ -b /dev/block/by-name/esp ]; then
+    say "check.esp_block=ok"
+  else
+    say "check.esp_block=MISMATCH"
+    ok=0
+  fi
 
   if [ "$ok" = "1" ]; then
     say "profile.match=yes"
@@ -79,65 +158,127 @@ check_profile() {
   return 1
 }
 
-bootctl_available() {
-  [ -x "$BOOTCTL_BIN" ] || return 1
-  out=$("$BOOTCTL_BIN" hal-info 2>&1) || return 1
-  case "$out" in
-    *'android.hardware.boot@aidl::IBootControl'*) return 0;;
-    *) return 1;;
-  esac
+# Capture stdout and exit code explicitly. bootctl boolean getters print 0/1
+# and return 70 for 0; any other empty/error result is treated as failure.
+BG_OUT=""
+BG_RC=0
+bootctl_get() {
+  BG_OUT=$("$BOOTCTL_BIN" "$@" 2>/dev/null)
+  BG_RC=$?
 }
 
-# Capture stdout even when bootctl uses non-zero exit for a false boolean
-# (is-slot-bootable / is-slot-marked-successful print 0/1 and return 70 for 0).
-bootctl_get() {
-  bg_out=$("$BOOTCTL_BIN" "$@" 2>/dev/null)
-  if [ -n "$bg_out" ]; then
-    printf '%s\n' "$bg_out"
-  else
-    printf 'error\n'
-  fi
+bootctl_bool_get() {
+  bootctl_get "$@"
+  case "$BG_OUT" in
+    0|1)
+      if [ "$BG_RC" = "0" ] || [ "$BG_RC" = "70" ]; then
+        return 0
+      fi
+      ;;
+  esac
+  BG_OUT=error
+  return 1
 }
 
 check_bootctl() {
-  if ! bootctl_available; then
+  bootctl_ok=1
+  bootctl_slot_ok=1
+  if [ ! -x "$BOOTCTL_BIN" ]; then
     say "soname.bootctl=unavailable"
+    bootctl_slot_ok=no
     return 1
   fi
+  bootctl_get hal-info
+  bootctl_hal=$BG_OUT
+  case "$bootctl_hal" in
+    *'android.hardware.boot@aidl::IBootControl'*) ;;
+    *)
+      say "soname.bootctl=unavailable"
+      bootctl_slot_ok=no
+      return 1
+      ;;
+  esac
   say "soname.bootctl=ok"
-  say "bootctl.hal=$(bootctl_get hal-info)"
-  say "bootctl.num_slots=$(bootctl_get get-number-slots)"
-  cur=$(bootctl_get get-current-slot)
-  act=$(bootctl_get get-active-boot-slot)
-  merge=$(bootctl_get get-snapshot-merge-status)
-  say "bootctl.current_slot=$cur"
-  say "bootctl.current_suffix=$(prop ro.boot.slot_suffix)"
-  say "bootctl.active_slot=$act"
-  say "bootctl.merge_status=$merge"
+  say "bootctl.hal=$bootctl_hal"
+
+  bootctl_get get-number-slots
+  num_slots=$BG_OUT
+  [ "$BG_RC" = "0" ] || { num_slots=error; bootctl_ok=0; }
+  [ "$num_slots" = "2" ] || bootctl_ok=0
+  say "bootctl.num_slots=$num_slots"
+
+  bootctl_get get-current-slot
+  current_slot=$BG_OUT
+  [ "$BG_RC" = "0" ] || { current_slot=error; bootctl_ok=0; }
+  case "$current_slot" in 0|1) ;; *) current_slot=error; bootctl_ok=0;; esac
+  bootctl_get get-active-boot-slot
+  active_slot=$BG_OUT
+  [ "$BG_RC" = "0" ] || { active_slot=error; bootctl_ok=0; }
+  case "$active_slot" in 0|1) ;; *) active_slot=error; bootctl_ok=0;; esac
+  bootctl_get get-snapshot-merge-status
+  merge_status=$BG_OUT
+  [ "$BG_RC" = "0" ] || { merge_status=error; bootctl_ok=0; }
+  case "$merge_status" in none) ;; *) bootctl_ok=0;; esac
+
+  current_suffix=$(prop ro.boot.slot_suffix)
+  say "bootctl.current_slot=$current_slot"
+  say "bootctl.current_suffix=$current_suffix"
+  say "bootctl.active_slot=$active_slot"
+  say "bootctl.merge_status=$merge_status"
+
+  suffix0=error; suffix1=error; boot0=error; boot1=error; succ0=error; succ1=error
   for slot in 0 1; do
-    suffix=$(bootctl_get get-suffix "$slot")
-    bootable=$(bootctl_get is-slot-bootable "$slot")
-    success=$(bootctl_get is-slot-marked-successful "$slot")
+    bootctl_get get-suffix "$slot"
+    suffix=$BG_OUT
+    if [ "$BG_RC" != "0" ]; then suffix=error; fi
+    case "$suffix" in _a|_b) ;; *) suffix=error; bootctl_ok=0;; esac
+    if bootctl_bool_get is-slot-bootable "$slot"; then bootable=$BG_OUT; else bootable=error; bootctl_ok=0; fi
+    if bootctl_bool_get is-slot-marked-successful "$slot"; then successful=$BG_OUT; else successful=error; bootctl_ok=0; fi
     say "bootctl.slot.$slot.suffix=$suffix"
     say "bootctl.slot.$slot.bootable=$bootable"
-    say "bootctl.slot.$slot.successful=$success"
+    say "bootctl.slot.$slot.successful=$successful"
+    if [ "$slot" = "0" ]; then
+      suffix0=$suffix; boot0=$bootable; succ0=$successful
+    else
+      suffix1=$suffix; boot1=$bootable; succ1=$successful
+    fi
   done
-  return 0
+
+  [ "$bootctl_ok" = "1" ] || bootctl_slot_ok=no
+  if [ "$bootctl_ok" = "1" ]; then
+    [ "$current_slot" = "$active_slot" ] || bootctl_slot_ok=no
+    [ "$merge_status" = "none" ] || bootctl_slot_ok=no
+    if [ "$current_slot" = "0" ]; then
+      [ "$current_suffix" = "$suffix0" ] || bootctl_slot_ok=no
+      [ "$boot0" = "1" ] && [ "$succ0" = "1" ] || bootctl_slot_ok=no
+    elif [ "$current_slot" = "1" ]; then
+      [ "$current_suffix" = "$suffix1" ] || bootctl_slot_ok=no
+      [ "$boot1" = "1" ] && [ "$succ1" = "1" ] || bootctl_slot_ok=no
+    else
+      bootctl_slot_ok=no
+    fi
+  fi
+  say "audit.slot_consistent=$bootctl_slot_ok"
+  [ "$bootctl_ok" = "1" ]
 }
 
 check_ota_prefs() {
   pref=/data/misc/update_engine/prefs
   if [ ! -d "$pref" ]; then
     say "ota.prefs=unavailable"
+    say "ota.state=busy_or_unknown"
     return 1
   fi
   busy=0
   if [ -r "$pref/update-state-next-operation" ]; then
     val=$(cat "$pref/update-state-next-operation" 2>/dev/null | tr -d ' \r\n')
     say "ota.next_operation=$val"
-    case "$val" in -1|'') ;; *) busy=1;; esac
+    if [ "$val" != "-1" ]; then
+      busy=1
+    fi
   else
-    say "ota.next_operation=missing"
+    say "ota.next_operation=missing_or_unreadable"
+    busy=1
   fi
   for f in payload-attempt-number post-install-succeeded verity-written update-completed-on-boot-id; do
     if [ -e "$pref/$f" ]; then
@@ -155,31 +296,41 @@ check_ota_prefs() {
 
 audit() {
   need_root
-  mkdir -p "$DATA_DIR" 2>/dev/null || true
-  tmp="$DATA_DIR/.status.env.tmp"
-  :
+  mkdir -p "$DATA_DIR" 2>/dev/null || fail "cannot create state dir"
+  chmod 700 "$DATA_DIR" 2>/dev/null || true
+  tmp="$DATA_DIR/.status.env.tmp.$$"
+  trap 'rm -f "$tmp"' EXIT INT TERM HUP
   {
     say "sallyport.version=0.1.0-phase0"
     say "sallyport.mode=read_only"
     say "sallyport.timestamp=$(date -u +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || date 2>/dev/null || echo unknown)"
-    profile_ok=yes
-    check_profile || profile_ok=no
-    bootctl_ok=yes
-    check_bootctl || bootctl_ok=no
-    ota_ok=yes
-    check_ota_prefs || ota_ok=no
+    if check_profile; then profile_ok=yes; else profile_ok=no; fi
+    if check_bootctl; then bootctl_ok=yes; else bootctl_ok=no; fi
+    if check_ota_prefs; then ota_ok=yes; else ota_ok=no; fi
+    if [ "$profile_ok" = "yes" ] && [ "$bootctl_ok" = "yes" ] && [ "$bootctl_slot_ok" = "yes" ] && [ "$ota_ok" = "yes" ]; then
+      audit_result=supported_ready
+      blocked_reason=none
+    else
+      audit_result=unsupported_or_blocked
+      blocked_reason=""
+      [ "$profile_ok" = "yes" ] || blocked_reason="$blocked_reason,profile"
+      [ "$bootctl_ok" = "yes" ] || blocked_reason="$blocked_reason,bootctl"
+      [ "$bootctl_slot_ok" = "yes" ] || blocked_reason="$blocked_reason,slot"
+      [ "$ota_ok" = "yes" ] || blocked_reason="$blocked_reason,ota"
+      blocked_reason=${blocked_reason#,}
+    fi
     say "audit.profile_ok=$profile_ok"
     say "audit.bootctl_ok=$bootctl_ok"
+    say "audit.slot_consistent=$bootctl_slot_ok"
     say "audit.ota_idle=$ota_ok"
-    if [ "$profile_ok" = "yes" ] && [ "$bootctl_ok" = "yes" ]; then
-      say "audit.result=supported_ready"
-    else
-      say "audit.result=unsupported_or_blocked"
-    fi
+    say "audit.blocked_reason=$blocked_reason"
+    say "audit.result=$audit_result"
   } > "$tmp"
-  mv "$tmp" "$STATE_FILE"
+  mv "$tmp" "$STATE_FILE" || fail "cannot replace status file"
+  chmod 600 "$STATE_FILE" 2>/dev/null || true
+  trap - EXIT INT TERM HUP
   cat "$STATE_FILE"
-  log "audit result=$(grep '^audit.result=' "$STATE_FILE" | cut -d= -f2) profile=$profile_ok bootctl=$bootctl_ok ota=$ota_ok"
+  log "audit result=$audit_result blocked=$blocked_reason profile=$profile_ok bootctl=$bootctl_ok slot=$bootctl_slot_ok ota=$ota_ok"
 }
 
 case "${1:-status}" in

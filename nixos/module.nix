@@ -2,7 +2,7 @@
 let
   cfg = config.services.sallyport;
   sallyportBoot = pkgs.writeShellScript "sallyport-boot" ''
-    export PATH="${lib.makeBinPath [ pkgs.coreutils ]}:$PATH"
+    export PATH="${lib.makeBinPath [ pkgs.coreutils ]}:''${PATH:-/run/current-system/sw/bin}"
     ${builtins.readFile ./sallyport-boot.sh}
   '';
 in
@@ -17,6 +17,7 @@ in
       wantedBy = [ "multi-user.target" ];
       after = [ "local-fs.target" "boot.mount" ];
       requires = [ "boot.mount" ];
+      unitConfig.RequiresMountsFor = [ "/boot" ];
       serviceConfig = {
         Type = "oneshot";
         RemainAfterExit = true;

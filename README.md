@@ -25,10 +25,18 @@ request, and restore stock state before any OTA can be affected.
 - Only read-only HAL commands are called (`hal-info`, `get-*`,
   `is-slot-*`); `arm`/`restore` are refused by `sallyportctl`.
 - Device profile allowlist (`profiles/pagani-lineage-23.2.env`) checks exact
-  device/model/board/SDK/Lineage version/verified-boot-state and partition
-  sizes; mismatches report `unsupported_or_blocked`.
+  device/model/board/SDK/Lineage version/build incremental/fingerprint/
+  verified-boot-state and partition sizes; mismatches report
+  `unsupported_or_blocked` with `audit.blocked_reason`.
+- `audit.result=supported_ready` requires profile match + valid HAL queries +
+  active/current slot consistency + merge `none` + active slot
+  bootable/successful + OTA prefs idle.
 - No writes to boot/vendor_boot/init_boot/dtbo/pvmfw/GPT/misc/vbmeta/firmware.
 - Audit output is kept under `/data/adb/sallyport/status.env` and logs only.
+- Phase 0 does **not** mount/read ESP, classify inactive boot images, backup
+  boot or implement arm/restore; those are Phase 1 gates.
+- For temporary local tests, path overrides require
+  `SALLYPORT_DEV_OVERRIDE=1`; installed module runs ignore override env vars.
 
 ## Build
 
@@ -40,6 +48,15 @@ nix flake check
 Install the zip as a KernelSU module, then run `su -c 'sh /data/adb/modules/sallyport/sallyportctl audit'`.
 The module's `service.sh` performs the same read-only audit after
 `sys.boot_completed=1`.
+
+For temporary local staging tests (not installed module):
+
+```sh
+SALLYPORT_DEV_OVERRIDE=1 \
+SALLYPORT_MODDIR=/data/local/tmp/sallyport-stage \
+SALLYPORT_DATA_DIR=/data/local/tmp/sallyport-data \
+  sh /data/local/tmp/sallyport-stage/sallyportctl audit
+```
 
 ## NixOS side
 

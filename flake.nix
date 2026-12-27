@@ -10,17 +10,7 @@
         "x86_64-linux"
         "aarch64-linux"
       ];
-      forAllSystems =
-        f:
-        nixpkgs.lib.genAttrs systems (
-          system:
-          f (
-            import nixpkgs {
-              inherit system;
-              config.allowUnfree = true;
-            }
-          )
-        );
+      forAllSystems = f: nixpkgs.lib.genAttrs systems (system: f (import nixpkgs { inherit system; }));
       version = "0.1.0-phase0";
     in
     {
@@ -30,16 +20,20 @@
           bootctl = pkgs.runCommand "bootctl-aidl-arm64-${version}" { } ''
             install -Dm755 ${./bootctl/prebuilt/bootctl-aidl-arm64} $out/bin/bootctl-aidl-arm64
             echo "61fab63406afe1818d7fa8a0d4b094352f15a7dd6ce6cf20f62e88818674dd54  $out/bin/bootctl-aidl-arm64" | sha256sum -c -
+            install -Dm644 ${./bootctl/NOTICE} $out/share/doc/sallyport/bootctl-NOTICE
+            install -Dm644 ${./bootctl/PROVENANCE.md} $out/share/doc/sallyport/bootctl-PROVENANCE.md
           '';
           androidModule = pkgs.runCommand "sallyport-android-${version}.zip" {
             nativeBuildInputs = [ pkgs.zip ];
           } ''
-            mkdir -p stage/bin stage/profiles
+            mkdir -p stage/bin stage/profiles stage/sallyport
             cp ${./android/module.prop} stage/module.prop
             cp ${./android/service.sh} stage/service.sh
             cp ${./android/sallyportctl} stage/sallyportctl
             cp ${./android/profiles/pagani-lineage-23.2.env} stage/profiles/pagani-lineage-23.2.env
             cp ${bootctl}/bin/bootctl-aidl-arm64 stage/bin/bootctl-aidl-arm64
+            cp ${./bootctl/NOTICE} stage/sallyport/NOTICE
+            cp ${./bootctl/PROVENANCE.md} stage/sallyport/PROVENANCE.md
             chmod 755 stage/service.sh stage/sallyportctl stage/bin/bootctl-aidl-arm64
             (
               cd stage
