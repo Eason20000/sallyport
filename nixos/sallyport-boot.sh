@@ -86,6 +86,27 @@ if [ "${#expected_uefi_sha256}" -ne 64 ]; then
   fail_log "armed state has invalid expected_uefi_sha256 length"
 fi
 
+slot_restore_result=pending_phase1
+slot_restore_rc=0
+if [ "${SALLYPORT_RESTORE_SLOT:-0}" = "1" ]; then
+  if [ -z "${SALLYPORT_QBOOTCTL:-}" ] || [ ! -x "$SALLYPORT_QBOOTCTL" ]; then
+    fail_log "slot restore enabled but qbootctl is unavailable"
+  fi
+  case "$previous_active_slot" in
+    a) prev_idx=0 ;;
+    b) prev_idx=1 ;;
+    *) fail_log "invalid previous_active_slot for qbootctl" ;;
+  esac
+  if restore_out=$("$SALLYPORT_QBOOTCTL" -s "$prev_idx" 2>&1); then
+    slot_restore_result=done
+    log "qbootctl restored active slot $prev_idx (previous Android slot $previous_active_slot)"
+  else
+    slot_restore_result=failed
+    slot_restore_rc=1
+    log "qbootctl restore active slot $prev_idx failed rc=$? output=$restore_out"
+  fi
+fi
+
 boot_id=$(cat /proc/sys/kernel/random/boot_id 2>/dev/null || echo unknown)
 kernel=$(uname -r 2>/dev/null || echo unknown)
 system_link=$(readlink /nix/var/nix/profiles/system 2>/dev/null || echo unknown)
@@ -109,12 +130,14 @@ now=$(date -u +%Y-%m-%dT%H:%M:%SZ)
   printf 'nixos_generation=%s\n' "$generation"
   printf 'nixos_toplevel=%s\n' "$toplevel"
   printf 'nixos_booted_at=%s\n' "$now"
-  printf 'slot_restore=pending_phase1\n'
+  printf 'slot_restore=%s\n' "$slot_restore_result"
 } > "$TMP_FILE"
 
 sync
 mv -f "$TMP_FILE" "$STATE_FILE"
 sync
 trap - EXIT INT TERM HUP
-log "recorded booted state target_slot=$target_slot previous_active_slot=$previous_active_slot generation=$generation toplevel=$toplevel"
-log "slot restoration not implemented in Phase 0; Android companion must handle recovery state"
+log "recorded booted state target_slot=$target_slot previous_active_slot=$previous_active_slot generation=$generation toplevel=$toplevel slot_restore=$slot_restore_result"
+if [ "$slot_restore_rc" != "0" ]; then
+  fail_log "slot restore failed after recording booted state"
+fi
