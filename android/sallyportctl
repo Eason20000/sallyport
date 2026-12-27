@@ -561,7 +561,86 @@ arm() {
   trap - EXIT INT TERM HUP
   umount_esp || fail "esp unmount failed after arm"
   say "arm.ok target_slot=${inactive_suffix#_} previous_active_slot=${current_suffix#_} image_sha256=$KNOWN_MU_SILICIUM_SHA256 backup=$backup_img"
-  log "arm ok target=${inactive_suffix#_} prev=${current_suffix#_} backup=$backup_img"
+  log "arm ok target=${inactive_suffix#_} prev=${current_suffix#} backup=$backup_img"
+}
+
+rearm() {
+  need_root
+  [ "${2:-}" = "--confirm" ] || fail "rearm requires --confirm"
+  preflight_base
+  if check_esp >/dev/null 2>&1; then :; else fail "esp read failed"; fi
+  if classify_inactive_boot >/dev/null 2>&1; then :; else fail "inactive boot classification failed"; fi
+  [ "$boot_class" = "mu-silicium" ] || fail "inactive boot is not known Mu-Silicium (got $boot_class); use arm"
+  [ "$boot_sha" = "$KNOWN_MU_SILICIUM_SHA256" ] || fail "inactive boot hash mismatch"
+  case "$inactive_slot" in 0|1) ;; *) fail "invalid inactive slot";; esac
+  case "$inactive_suffix" in
+    _a) EXPECTED_BOOT_STOCK_SHA=$KNOWN_STOCK_BOOT_A_SHA256 ;;
+    _b) EXPECTED_BOOT_STOCK_SHA=$KNOWN_STOCK_BOOT_B_SHA256 ;;
+    *) fail "invalid inactive suffix" ;;
+  esac
+  backup_dir="$DATA_DIR/backups"
+  backup_img="$backup_dir/boot${inactive_suffix}.img"
+  backup_sha="$backup_dir/boot${inactive_suffix}.img.sha256"
+  [ -f "$backup_img" ] || fail "missing backup image"
+  [ -f "$backup_sha" ] || fail "missing backup sha file"
+  backup_sum=$(cat "$backup_sha" 2>/dev/null | tr -d ' \r\n')
+  actual=$(sha256sum "$backup_img" 2>/dev/null)
+  actual=${actual%% *}
+  [ "$backup_sum" = "$actual" ] || fail "backup sha mismatch"
+  [ "$backup_sum" = "$EXPECTED_BOOT_STOCK_SHA" ] || fail "backup is not known stock image"
+  mount_esp_rw
+  state_path="$esp_mnt/EFI/sallyport/state.env"
+  prev_state="$DATA_DIR/.state.env.prev.$$"
+  tmp="$esp_mnt/EFI/sallyport/.state.env.tmp.$$"
+  rm -f "$prev_state" 2>/dev/null || true
+  if [ -f "$state_path" ]; then
+    existing_state=""
+    while IFS='=' read -r k v || [ -n "${k:-}" ]; do
+      [ "$k" = "state" ] && { existing_state=$v; break; }
+    done < "$state_path"
+    existing_state=$(printf '%s' "$existing_state" | tr -d '\r\n')
+    case "$existing_state" in clean|booted) ;; *) fail "refusing rearm: existing ESP state=$existing_state" ;; esac
+    cp "$state_path" "$prev_state" 2>/dev/null || fail "cannot save previous ESP state"
+    chmod 600 "$prev_state" 2>/dev/null || true
+  else
+    : > "$prev_state" 2>/dev/null || fail "cannot stage previous ESP state"
+    chmod 600 "$prev_state" 2>/dev/null || true
+  fi
+  trap 'umount_esp 2>/dev/null || true; rm -f "$tmp" "$prev_state" 2>/dev/null || true' EXIT INT TERM HUP
+  mkdir -p "$esp_mnt/EFI/sallyport" 2>/dev/null || fail "cannot create ESP sallyport dir"
+  {
+    printf 'state=armed\n'
+    printf 'target_slot=%s\n' "${inactive_suffix#_}"
+    printf 'previous_active_slot=%s\n' "${current_suffix#_}"
+    printf 'expected_uefi_sha256=%s\n' "$KNOWN_MU_SILICIUM_SHA256"
+    printf 'armed_at=%s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || date 2>/dev/null || echo unknown)"
+    printf 'device_profile=%s\n' "$PROFILE_ID"
+  } > "$tmp" || fail "cannot stage ESP state"
+  sync
+  mv -f "$tmp" "$state_path" || fail "cannot rename ESP state"
+  sync
+  bootctl_get set-active-boot-slot "$inactive_slot"
+  set_rc=$BG_RC
+  bootctl_get get-active-boot-slot
+  active_after=$BG_OUT
+  if [ "$set_rc" != "0" ] || [ "$active_after" != "$inactive_slot" ]; then
+    if [ "$active_after" != "$current_slot" ]; then
+      bootctl_get set-active-boot-slot "$current_slot" >/dev/null 2>&1 || true
+    fi
+    if [ -s "$prev_state" ]; then
+      cp "$prev_state" "$tmp" 2>/dev/null && sync && mv -f "$tmp" "$state_path" 2>/dev/null || true
+    else
+      printf 'state=clean\n' > "$tmp" 2>/dev/null || true
+      sync; mv -f "$tmp" "$state_path" 2>/dev/null || true
+    fi
+    sync
+    fail "rearm slot switch failed (state restored, boot untouched)"
+  fi
+  trap - EXIT INT TERM HUP
+  umount_esp || fail "esp unmount failed after rearm"
+  rm -f "$prev_state" 2>/dev/null || true
+  say "rearm.ok target_slot=${inactive_suffix#_} previous_active_slot=${current_suffix#_} image_sha256=$KNOWN_MU_SILICIUM_SHA256 backup=$backup_img boot_write=skipped"
+  log "rearm ok target=${inactive_suffix#_} prev=${current_suffix#_} boot_write=skipped backup=$backup_img"
 }
 
 restore() {
@@ -624,6 +703,9 @@ case "${1:-status}" in
   arm)
     arm "$@"
     ;;
+  rearm)
+    rearm "$@"
+    ;;
   restore)
     restore "$@"
     ;;
@@ -633,8 +715,8 @@ case "${1:-status}" in
     exit 2
     ;;
   *)
-    say "Usage: sallyportctl status|audit|profile|version"
-    say "Phase 0 is read-only; arm/restore are disabled."
+    say "Usage: sallyportctl status|audit|profile|version|arm|rearm|restore"
+    say "arm/rearm/restore require --confirm and a matching pagani profile."
     exit 64
     ;;
 esac

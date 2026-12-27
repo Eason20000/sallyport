@@ -49,6 +49,13 @@ Install the zip as a KernelSU module, then run `su -c 'sh /data/adb/modules/sall
 The module's `service.sh` performs the same read-only audit after
 `sys.boot_completed=1`.
 
+After the first `arm --confirm` has written Mu-Silicium to inactive `boot_a`,
+subsequent entries from Android can use `rearm --confirm`: it verifies the
+inactive boot partition still matches the known Mu-Silicium hash and that the
+stock backup is intact, updates only the ESP `state.env` to `armed`, and
+switches the active slot without writing `boot_a`. `restore --confirm`
+remains the way to return `boot_a` to stock and ESP state to clean.
+
 For temporary local staging tests (not installed module):
 
 ```sh
