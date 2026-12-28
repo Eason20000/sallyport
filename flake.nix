@@ -128,6 +128,12 @@
             echo "6ec44497a312b98164ba82fdbc445268f68e44147cb3a7730d53ac83e1ce20d6  ${./webroot/mdui.css}" | sha256sum -c -
             grep -q 'mdui.global.js' ${./webroot/index.html}
             grep -q 'mdui.css' ${./webroot/index.html}
+            grep -q 'class="mdui-theme-auto"' ${./webroot/index.html}
+            grep -q 'content="light dark"' ${./webroot/index.html}
+            grep -q 'color-scheme: light dark' ${./webroot/index.html}
+            grep -q 'background: Canvas' ${./webroot/index.html}
+            grep -q 'setTheme("auto")' ${./webroot/app.js}
+            ! grep -q 'mdui-theme-dark' ${./webroot/index.html}
             touch $out
           '';
           module-zip-layout = pkgs.runCommand "sallyport-module-zip-layout" {
