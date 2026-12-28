@@ -1,46 +1,181 @@
 #!/system/bin/sh
-# Sallyport Android companion - guarded Android/UEFI boot-slot switching.
-# Audits are read-only; arm/rearm/restore require --confirm and strict checks.
+# SPDX-License-Identifier: GPL-3.0-only
+# Sallyport Android companion - guarded Android/UEFI boot slot companion.
+# Model: dynamic current/other slots; ESP only stores optional boot-next token.
+# All write operations require explicit --confirm and strict preflight guards.
 set -u
 umask 077
 
-PATH=/system/bin:/vendor/bin:/data/adb/ksu/bin:${PATH:-}
-case "$0" in
-  */*) SELF_DIR=${0%/*} ;;
-  *) SELF_DIR=$(pwd) ;;
-esac
-if [ "${SALLYPORT_DEV_OVERRIDE:-0}" = "1" ]; then
-  MODDIR=${SALLYPORT_MODDIR:-$SELF_DIR}
+VERSION=0.3.0
+BOOTCTL_SHA256=61fab63406afe1818d7fa8a0d4b094352f15a7dd6ce6cf20f62e88818674dd54
+SCRIPT_DIR=$(
+  case "$0" in
+    */*) printf '%s' "${0%/*}" ;;
+    *) pwd ;;
+  esac
+)
+
+DEV_OVERRIDE=${SALLYPORT_DEV_OVERRIDE:-0}
+if [ "$DEV_OVERRIDE" = "1" ]; then
+  MODDIR=${SALLYPORT_MODDIR:-$SCRIPT_DIR}
   DATA_DIR=${SALLYPORT_DATA_DIR:-/data/adb/sallyport}
-  PROFILE_FILE=${SALLYPORT_PROFILE:-"$MODDIR/profiles/pagani-lineage-23.2.env"}
-  BOOTCTL_BIN=${SALLYPORT_BOOTCTL:-"$MODDIR/bin/bootctl-aidl-arm64"}
+  PROFILE_FILE=${SALLYPORT_PROFILE:-$MODDIR/profiles/pagani-lineage-23.2.env}
+  BOOTCTL_BIN=${SALLYPORT_BOOTCTL:-$MODDIR/bin/bootctl-aidl-arm64}
+  PAYLOAD_MANIFEST=${SALLYPORT_PAYLOAD_MANIFEST:-$MODDIR/payload/uefi/manifest.env}
+  PAYLOAD_IMAGE=${SALLYPORT_PAYLOAD_IMAGE:-$MODDIR/payload/uefi/mu-silicium-pagani.img}
+  DEV_DIR=${SALLYPORT_DEV_DIR:-/dev/block/by-name}
+  ESP_DEV=${SALLYPORT_ESP_DEV:-$DEV_DIR/esp}
+  ESP_DIR_OVERRIDE=${SALLYPORT_ESP_DIR:-}
 else
-  MODDIR=$SELF_DIR
+  MODDIR=$SCRIPT_DIR
   DATA_DIR=/data/adb/sallyport
   PROFILE_FILE="$MODDIR/profiles/pagani-lineage-23.2.env"
   BOOTCTL_BIN="$MODDIR/bin/bootctl-aidl-arm64"
+  PAYLOAD_MANIFEST="$MODDIR/payload/uefi/manifest.env"
+  PAYLOAD_IMAGE="$MODDIR/payload/uefi/mu-silicium-pagani.img"
+  DEV_DIR=/dev/block/by-name
+  ESP_DEV="$DEV_DIR/esp"
+  ESP_DIR_OVERRIDE=""
 fi
-STATE_FILE="$DATA_DIR/status.env"
-LOG_FILE="$DATA_DIR/sallyport.log"
 
-say() { printf '%s\n' "$*"; }
+LOG_FILE="$DATA_DIR/sallyport.log"
+LOCK_DIR="$DATA_DIR/.lock"
+ESP_MNT="$DATA_DIR/mnt"
+ESP_DIR=""
+ESP_MOUNTED=0
+LOCK_HELD=0
+QUIET=0
+TMP_TOKEN=""
+
+say() {
+  [ "$QUIET" = "1" ] && return 0
+  printf '%s\n' "$*"
+}
+
 log() {
   mkdir -p "$DATA_DIR" 2>/dev/null || true
   ts=$(date -u +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || date 2>/dev/null || echo unknown)
+  if [ -f "$LOG_FILE" ]; then
+    lsize=$(wc -c < "$LOG_FILE" 2>/dev/null || echo 0)
+    if [ "${lsize:-0}" -gt 262144 ] 2>/dev/null; then
+      tail -c 65536 "$LOG_FILE" > "$LOG_FILE.tmp" 2>/dev/null && mv -f "$LOG_FILE.tmp" "$LOG_FILE" 2>/dev/null || true
+    fi
+  fi
   printf '%s %s\n' "$ts" "$*" >> "$LOG_FILE" 2>/dev/null || true
 }
-fail() { say "SALLYPORT_ERROR: $*"; log "ERROR: $*"; exit 1; }
+
+fail() {
+  say "SALLYPORT_ERROR: $*"
+  log "ERROR: $*"
+  exit 1
+}
+
+usage() {
+  cat <<'EOF'
+Usage: sallyportctl <command> [options]
+
+Read-only:
+  status [--json] | audit
+  profile
+  version
+
+Payload management (writes inactive/other boot slot only):
+  payload status
+  payload update --confirm
+
+Slot switching (targets the other slot implicitly):
+  boot one-time --confirm [--allow-outdated]
+  boot switch --confirm [--allow-outdated]
+
+Boot agent (run once by service.sh after boot completes):
+  agent
+  decommission --confirm
+EOF
+}
+
+usage_error() {
+  printf 'SALLYPORT_ERROR: %s\n' "$*" >&2
+  usage >&2
+  exit 64
+}
+
+cleanup() {
+  if [ -n "$TMP_TOKEN" ]; then
+    rm -f "$TMP_TOKEN" 2>/dev/null || true
+  fi
+  if [ "$ESP_MOUNTED" = "1" ]; then
+    sync 2>/dev/null || true
+    umount "$ESP_MNT" 2>/dev/null || true
+    ESP_MOUNTED=0
+  fi
+  if [ "$LOCK_HELD" = "1" ]; then
+    rm -rf "$LOCK_DIR" 2>/dev/null || true
+    LOCK_HELD=0
+  fi
+}
+trap cleanup EXIT INT TERM HUP
+
 need_root() {
   uid=$(id -u 2>/dev/null || echo unknown)
   [ "$uid" = "0" ] || fail "root required (uid=$uid)"
 }
+
 prop() { getprop "$1" 2>/dev/null | tr -d '\r\n'; }
-part_size() {
-  blockdev --getsize64 "/dev/block/by-name/$1" 2>/dev/null || echo unknown
+
+is_boot_block() {
+  p=$1
+  if [ -b "$p" ]; then
+    return 0
+  fi
+  if [ "$DEV_OVERRIDE" = "1" ] && [ -f "$p" ]; then
+    return 0
+  fi
+  return 1
 }
 
-# Initialize all profile fields so missing keys never inherit caller env or
-# abort under `set -u`.
+part_path() { printf '%s/%s' "$DEV_DIR" "$1"; }
+
+part_size() {
+  p=$(part_path "$1")
+  if [ -b "$p" ]; then
+    blockdev --getsize64 "$p" 2>/dev/null || echo unknown
+  elif [ "$DEV_OVERRIDE" = "1" ] && [ -f "$p" ]; then
+    wc -c < "$p" 2>/dev/null | tr -d ' ' || echo unknown
+  else
+    echo unknown
+  fi
+}
+
+sha256_file() {
+  s=$(sha256sum "$1" 2>/dev/null) || return 1
+  printf '%s' "${s%% *}"
+}
+
+sha256_part() {
+  s=$(sha256sum "$(part_path "$1")" 2>/dev/null) || return 1
+  printf '%s' "${s%% *}"
+}
+
+acquire_lock() {
+  mkdir -p "$DATA_DIR" 2>/dev/null || fail "cannot create data dir $DATA_DIR"
+  chmod 700 "$DATA_DIR" 2>/dev/null || true
+  if mkdir "$LOCK_DIR" 2>/dev/null; then
+    LOCK_HELD=1
+    printf '%s\n' "$$" > "$LOCK_DIR/pid" 2>/dev/null || true
+    return 0
+  fi
+  oldpid=$(cat "$LOCK_DIR/pid" 2>/dev/null | tr -d ' \r\n')
+  if [ -n "$oldpid" ] && kill -0 "$oldpid" 2>/dev/null; then
+    fail "another sallyport operation is running (pid $oldpid)"
+  fi
+  log "removing stale lock (pid=${oldpid:-unknown})"
+  rm -rf "$LOCK_DIR" 2>/dev/null || true
+  mkdir "$LOCK_DIR" 2>/dev/null || fail "cannot acquire operation lock"
+  LOCK_HELD=1
+  printf '%s\n' "$$" > "$LOCK_DIR/pid" 2>/dev/null || true
+}
+
+# ---------- profile ----------
 PROFILE_ID=__missing__
 EXPECTED_PRODUCT_DEVICE=__missing__
 EXPECTED_PRODUCT_MODEL=__missing__
@@ -65,7 +200,6 @@ EXPECTED_PVMFW_SIZE=__missing__
 EXPECTED_ESP_SIZE=__missing__
 KNOWN_STOCK_BOOT_A_SHA256=__missing__
 KNOWN_STOCK_BOOT_B_SHA256=__missing__
-KNOWN_MU_SILICIUM_SHA256=__missing__
 
 load_profile() {
   if [ ! -f "$PROFILE_FILE" ] || [ -L "$PROFILE_FILE" ] || [ ! -r "$PROFILE_FILE" ]; then
@@ -75,10 +209,10 @@ load_profile() {
   cr=$(printf '\r')
   seen=" "
   while IFS='=' read -r k v || [ -n "${k:-}" ]; do
-    case "$k" in ''|'#'*) continue;; esac
-    case " $seen " in *" $k "*) say "profile.error=duplicate_key:$k"; return 1;; esac
+    case "$k" in ''|'#'*) continue ;; esac
+    case " $seen " in *" $k "*) say "profile.error=duplicate_key:$k"; return 1 ;; esac
     seen="$seen$k "
-    case "$v" in *"$cr"*) say "profile.error=cr_in_file"; return 1;; esac
+    case "$v" in *"$cr"*) say "profile.error=cr_in_file"; return 1 ;; esac
     case "$k" in
       PROFILE_ID) PROFILE_ID=$v ;;
       EXPECTED_PRODUCT_DEVICE) EXPECTED_PRODUCT_DEVICE=$v ;;
@@ -104,7 +238,6 @@ load_profile() {
       EXPECTED_ESP_SIZE) EXPECTED_ESP_SIZE=$v ;;
       KNOWN_STOCK_BOOT_A_SHA256) KNOWN_STOCK_BOOT_A_SHA256=$v ;;
       KNOWN_STOCK_BOOT_B_SHA256) KNOWN_STOCK_BOOT_B_SHA256=$v ;;
-      KNOWN_MU_SILICIUM_SHA256) KNOWN_MU_SILICIUM_SHA256=$v ;;
       *) say "profile.error=unknown_key:$k"; return 1 ;;
     esac
   done < "$PROFILE_FILE"
@@ -122,7 +255,7 @@ check_eq() {
 }
 
 check_profile() {
-  load_profile || { say "profile.match=no"; return 1; }
+  load_profile || { PROFILE_OK=0; say "profile.match=no"; return 1; }
   ok=1
   say "profile.id=$PROFILE_ID"
   check_eq product_device "$EXPECTED_PRODUCT_DEVICE" "$(prop ro.product.device)" || ok=0
@@ -149,28 +282,33 @@ check_profile() {
     check_eq "pvmfw_${slot}_size" "$EXPECTED_PVMFW_SIZE" "$(part_size "pvmfw_${slot}")" || ok=0
   done
   check_eq esp_size "$EXPECTED_ESP_SIZE" "$(part_size esp)" || ok=0
-  if [ -b /dev/block/by-name/esp ]; then
+  if is_boot_block "$(part_path esp)"; then
     say "check.esp_block=ok"
   else
     say "check.esp_block=MISMATCH"
     ok=0
   fi
-
   if [ "$ok" = "1" ]; then
+    PROFILE_OK=1
     say "profile.match=yes"
     return 0
   fi
+  PROFILE_OK=0
   say "profile.match=no"
   return 1
 }
 
-# Capture stdout and exit code explicitly. bootctl boolean getters print 0/1
-# and return 70 for 0; any other empty/error result is treated as failure.
+# ---------- bootctl HAL ----------
 BG_OUT=""
 BG_RC=0
 bootctl_get() {
-  BG_OUT=$("$BOOTCTL_BIN" "$@" 2>/dev/null)
-  BG_RC=$?
+  if command -v timeout >/dev/null 2>&1; then
+    BG_OUT=$(timeout 15 "$BOOTCTL_BIN" "$@" 2>>"$LOG_FILE")
+    BG_RC=$?
+  else
+    BG_OUT=$("$BOOTCTL_BIN" "$@" 2>>"$LOG_FILE")
+    BG_RC=$?
+  fi
 }
 
 bootctl_bool_get() {
@@ -186,537 +324,914 @@ bootctl_bool_get() {
   return 1
 }
 
-check_bootctl() {
-  bootctl_ok=1
-  slot_ok=1
-  if [ ! -x "$BOOTCTL_BIN" ]; then
-    say "soname.bootctl=unavailable"
-    bootctl_slot_ok=no
+check_bootctl_binary() {
+  BOOTCTL_HASH_OK=0
+  if [ ! -f "$BOOTCTL_BIN" ] || [ ! -x "$BOOTCTL_BIN" ]; then
+    say "bootctl.binary=unavailable"
     return 1
   fi
+  if [ "$DEV_OVERRIDE" = "1" ] && [ "${SALLYPORT_SKIP_BOOTCTL_HASH:-0}" = "1" ]; then
+    say "bootctl.hash=skipped_dev"
+    BOOTCTL_HASH_OK=1
+    return 0
+  fi
+  sum=$(sha256_file "$BOOTCTL_BIN" 2>/dev/null) || sum=error
+  if [ "$sum" = "$BOOTCTL_SHA256" ]; then
+    say "bootctl.hash=ok sha256=$sum"
+    BOOTCTL_HASH_OK=1
+    return 0
+  fi
+  say "bootctl.hash=MISMATCH expected=$BOOTCTL_SHA256 actual=$sum"
+  return 1
+}
+
+# Sets: CURRENT_SLOT_NUM/ACTIVE_SLOT_NUM (0/1 or error), *_LETTER, CURRENT_SUFFIX,
+# OTHER_SLOT_NUM/OTHER_SLOT_LETTER/OTHER_SUFFIX, BOOTCTL_OK, SLOT_OK, etc.
+check_bootctl() {
+  BOOTCTL_OK=0
+  SLOT_OK=0
+  CURRENT_SLOT_NUM=error
+  ACTIVE_SLOT_NUM=error
+  CURRENT_SLOT_LETTER=error
+  ACTIVE_SLOT_LETTER=error
+  OTHER_SLOT_NUM=error
+  OTHER_SLOT_LETTER=error
+  CURRENT_SUFFIX=error
+  OTHER_SUFFIX=error
+  MERGE_STATUS=error
+  BOOT0=error; SUCC0=error; BOOT1=error; SUCC1=error
+  SUFFIX0=error; SUFFIX1=error
+  ACTIVE_MATCHES_CURRENT=no
+
+  check_bootctl_binary || return 1
+  ok=1
   bootctl_get hal-info
-  bootctl_hal=$BG_OUT
-  case "$bootctl_hal" in
-    *'android.hardware.boot@aidl::IBootControl'*) ;;
-    *)
-      say "soname.bootctl=unavailable"
-      bootctl_slot_ok=no
-      return 1
-      ;;
+  hal=$BG_OUT
+  case "$hal" in
+    *'android.hardware.boot@aidl::IBootControl'*) say "bootctl.hal=$hal" ;;
+    *) say "bootctl.hal=unavailable"; return 1 ;;
   esac
-  say "soname.bootctl=ok"
-  say "bootctl.hal=$bootctl_hal"
 
   bootctl_get get-number-slots
   num_slots=$BG_OUT
-  [ "$BG_RC" = "0" ] || { num_slots=error; bootctl_ok=0; }
-  [ "$num_slots" = "2" ] || bootctl_ok=0
+  [ "$BG_RC" = "0" ] && [ "$num_slots" = "2" ] || ok=0
   say "bootctl.num_slots=$num_slots"
 
   bootctl_get get-current-slot
-  current_slot=$BG_OUT
-  [ "$BG_RC" = "0" ] || { current_slot=error; bootctl_ok=0; }
-  case "$current_slot" in 0|1) ;; *) current_slot=error; bootctl_ok=0;; esac
+  cur=$BG_OUT
+  if [ "$BG_RC" = "0" ]; then
+    case "$cur" in 0|1) CURRENT_SLOT_NUM=$cur ;; *) ok=0 ;; esac
+  else
+    ok=0
+  fi
   bootctl_get get-active-boot-slot
-  active_slot=$BG_OUT
-  [ "$BG_RC" = "0" ] || { active_slot=error; bootctl_ok=0; }
-  case "$active_slot" in 0|1) ;; *) active_slot=error; bootctl_ok=0;; esac
+  act=$BG_OUT
+  if [ "$BG_RC" = "0" ]; then
+    case "$act" in 0|1) ACTIVE_SLOT_NUM=$act ;; *) ok=0 ;; esac
+  else
+    ok=0
+  fi
   bootctl_get get-snapshot-merge-status
-  merge_status=$BG_OUT
-  [ "$BG_RC" = "0" ] || { merge_status=error; bootctl_ok=0; }
-  case "$merge_status" in none) ;; *) bootctl_ok=0;; esac
+  MERGE_STATUS=$BG_OUT
+  [ "$BG_RC" = "0" ] && [ "$MERGE_STATUS" = "none" ] || ok=0
 
-  current_suffix=$(prop ro.boot.slot_suffix)
-  say "bootctl.current_slot=$current_slot"
-  say "bootctl.current_suffix=$current_suffix"
-  say "bootctl.active_slot=$active_slot"
-  say "bootctl.merge_status=$merge_status"
-
-  suffix0=error; suffix1=error; boot0=error; boot1=error; succ0=error; succ1=error
   for slot in 0 1; do
     bootctl_get get-suffix "$slot"
     suffix=$BG_OUT
-    if [ "$BG_RC" != "0" ]; then suffix=error; fi
-    case "$suffix" in _a|_b) ;; *) suffix=error; bootctl_ok=0;; esac
-    if bootctl_bool_get is-slot-bootable "$slot"; then bootable=$BG_OUT; else bootable=error; bootctl_ok=0; fi
-    if bootctl_bool_get is-slot-marked-successful "$slot"; then successful=$BG_OUT; else successful=error; bootctl_ok=0; fi
+    [ "$BG_RC" = "0" ] || suffix=error
+    if bootctl_bool_get is-slot-bootable "$slot"; then bootable=$BG_OUT; else bootable=error; ok=0; fi
+    if bootctl_bool_get is-slot-marked-successful "$slot"; then successful=$BG_OUT; else successful=error; ok=0; fi
+    if [ "$slot" = "0" ]; then
+      SUFFIX0=$suffix; BOOT0=$bootable; SUCC0=$successful
+    else
+      SUFFIX1=$suffix; BOOT1=$bootable; SUCC1=$successful
+    fi
     say "bootctl.slot.$slot.suffix=$suffix"
     say "bootctl.slot.$slot.bootable=$bootable"
     say "bootctl.slot.$slot.successful=$successful"
-    if [ "$slot" = "0" ]; then
-      suffix0=$suffix; boot0=$bootable; succ0=$successful
-    else
-      suffix1=$suffix; boot1=$bootable; succ1=$successful
-    fi
   done
 
-  inactive_slot=unknown
-  inactive_suffix=unknown
-  if [ "$current_slot" = "0" ]; then
-    inactive_slot=1
-    inactive_suffix=_b
-  elif [ "$current_slot" = "1" ]; then
-    inactive_slot=0
-    inactive_suffix=_a
-  fi
-  [ "$bootctl_ok" = "1" ] || slot_ok=0
-  if [ "$bootctl_ok" = "1" ]; then
-    [ "$current_slot" = "$active_slot" ] || slot_ok=0
-    [ "$merge_status" = "none" ] || slot_ok=0
-    if [ "$current_slot" = "0" ]; then
-      [ "$current_suffix" = "$suffix0" ] || slot_ok=0
-      [ "$boot0" = "1" ] && [ "$succ0" = "1" ] || slot_ok=0
-    elif [ "$current_slot" = "1" ]; then
-      [ "$current_suffix" = "$suffix1" ] || slot_ok=0
-      [ "$boot1" = "1" ] && [ "$succ1" = "1" ] || slot_ok=0
+  [ "$SUFFIX0" = "_a" ] || ok=0
+  [ "$SUFFIX1" = "_b" ] || ok=0
+
+  case "$CURRENT_SLOT_NUM" in
+    0) CURRENT_SLOT_LETTER=a; CURRENT_SUFFIX=_a; OTHER_SLOT_NUM=1; OTHER_SLOT_LETTER=b; OTHER_SUFFIX=_b ;;
+    1) CURRENT_SLOT_LETTER=b; CURRENT_SUFFIX=_b; OTHER_SLOT_NUM=0; OTHER_SLOT_LETTER=a; OTHER_SUFFIX=_a ;;
+    *) ok=0 ;;
+  esac
+  case "$ACTIVE_SLOT_NUM" in
+    0) ACTIVE_SLOT_LETTER=a ;;
+    1) ACTIVE_SLOT_LETTER=b ;;
+    *) ok=0 ;;
+  esac
+
+  prop_suffix=$(prop ro.boot.slot_suffix)
+  say "bootctl.current_slot=${CURRENT_SLOT_LETTER}"
+  say "bootctl.current_suffix=$prop_suffix"
+  say "bootctl.active_slot=${ACTIVE_SLOT_LETTER}"
+  say "bootctl.merge_status=$MERGE_STATUS"
+
+  if [ "$ok" = "1" ]; then
+    [ "$prop_suffix" = "$CURRENT_SUFFIX" ] || ok=0
+    if [ "$CURRENT_SLOT_NUM" = "0" ]; then
+      [ "$BOOT0" = "1" ] && [ "$SUCC0" = "1" ] || ok=0
     else
-      slot_ok=0
+      [ "$BOOT1" = "1" ] && [ "$SUCC1" = "1" ] || ok=0
+    fi
+    if [ "$CURRENT_SLOT_NUM" = "$ACTIVE_SLOT_NUM" ]; then
+      ACTIVE_MATCHES_CURRENT=yes
+    else
+      ACTIVE_MATCHES_CURRENT=no
     fi
   fi
-  if [ "$slot_ok" = "1" ]; then bootctl_slot_ok=yes; else bootctl_slot_ok=no; fi
-  [ "$bootctl_ok" = "1" ]
+  if [ "$ok" = "1" ]; then
+    BOOTCTL_OK=1
+    SLOT_OK=1
+    say "bootctl.active_matches_current=$ACTIVE_MATCHES_CURRENT"
+    return 0
+  fi
+  say "bootctl.active_matches_current=$ACTIVE_MATCHES_CURRENT"
+  return 1
 }
 
+# ---------- OTA prefs ----------
 check_ota_prefs() {
-  pref=/data/misc/update_engine/prefs
-  if [ ! -d "$pref" ]; then
-    say "ota.prefs=unavailable"
-    say "ota.state=busy_or_unknown"
-    return 1
+  OTA_OK=0
+  if [ "$DEV_OVERRIDE" = "1" ] && [ -n "${SALLYPORT_OTA_PREFS:-}" ]; then
+    pref=$SALLYPORT_OTA_PREFS
+  else
+    pref=/data/misc/update_engine/prefs
   fi
-  busy=0
-  if [ -r "$pref/update-state-next-operation" ]; then
-    val=$(cat "$pref/update-state-next-operation" 2>/dev/null | tr -d ' \r\n')
-    say "ota.next_operation=$val"
-    if [ "$val" != "-1" ]; then
+  if [ -d "$pref" ]; then
+    busy=0
+    if [ -r "$pref/update-state-next-operation" ]; then
+      val=$(cat "$pref/update-state-next-operation" 2>/dev/null | tr -d ' \r\n')
+      say "ota.next_operation=$val"
+      [ "$val" = "-1" ] || busy=1
+    else
+      say "ota.next_operation=missing_or_unreadable"
       busy=1
     fi
+    for f in payload-attempt-number post-install-succeeded verity-written update-completed-on-boot-id; do
+      if [ -e "$pref/$f" ]; then
+        say "ota.marker.$f=present"
+        busy=1
+      fi
+    done
   else
-    say "ota.next_operation=missing_or_unreadable"
+    say "ota.prefs=unavailable"
     busy=1
   fi
-  for f in payload-attempt-number post-install-succeeded verity-written update-completed-on-boot-id; do
-    if [ -e "$pref/$f" ]; then
-      say "ota.marker.$f=present"
-      busy=1
-    fi
-  done
   if [ "$busy" = "1" ]; then
     say "ota.state=busy_or_unknown"
     return 1
   fi
+  OTA_OK=1
   say "ota.state=idle"
   return 0
 }
 
-check_esp() {
-  esp_ok=yes
-  esp_mnt="$DATA_DIR/mnt"
-  mkdir -p "$esp_mnt" 2>/dev/null || { say "esp.mount=unavailable"; esp_ok=no; return 1; }
-  chmod 700 "$esp_mnt" 2>/dev/null || true
-  if ! mount -t vfat -o ro /dev/block/by-name/esp "$esp_mnt" 2>/dev/null; then
-    say "esp.mount=unavailable"
-    esp_ok=no
-    return 1
-  fi
-  say "esp.mount=ok"
-  state_file="$esp_mnt/EFI/sallyport/state.env"
-  if [ -f "$state_file" ]; then
-    state_val=""
-    while IFS='=' read -r k v || [ -n "${k:-}" ]; do
-      [ "$k" = "state" ] && { state_val=$v; break; }
-    done < "$state_file"
-    state_val=$(printf '%s' "$state_val" | tr -d '\r\n')
-    [ -n "$state_val" ] || state_val=invalid
-    say "esp.state_file=present"
-    say "esp.state=$state_val"
-  else
-    say "esp.state_file=missing"
-    say "esp.state=clean"
-  fi
-  if ! umount "$esp_mnt" 2>/dev/null; then
-    say "esp.umount=error"
-    esp_ok=no
-    return 1
-  fi
-  say "esp.umount=ok"
+# ---------- payload manifest/descriptor ----------
+PAYLOAD_MANIFEST_OK=0
+PAYLOAD_ID=__missing__
+PAYLOAD_NAME=__missing__
+PAYLOAD_VERSION=__missing__
+PAYLOAD_VERSION_CODE=__missing__
+PAYLOAD_FORMAT=__missing__
+PAYLOAD_RAW_SIZE=__missing__
+PAYLOAD_RAW_SHA256=__missing__
+PAYLOAD_PADDED_SIZE=__missing__
+PAYLOAD_PADDED_SHA256=__missing__
+
+valid_hex64() {
+  case "$1" in
+    *[!0-9a-f]*) return 1 ;;
+  esac
+  [ "${#1}" -eq 64 ]
+}
+
+valid_uint() {
+  case "$1" in ''|*[!0-9]*) return 1 ;; esac
   return 0
 }
 
-classify_inactive_boot() {
-  boot_class=unknown
-  boot_sha=unavailable
-  if [ "$inactive_slot" = "unknown" ] || [ "$inactive_suffix" = "unknown" ]; then
-    say "boot.inactive_slot=unknown"
-    say "boot.inactive_class=unknown"
-    boot_ok=no
+valid_token_value() {
+  case "$1" in ''|*[!A-Za-z0-9._:-]*) return 1 ;; esac
+  return 0
+}
+
+load_payload_manifest() {
+  PAYLOAD_MANIFEST_OK=0
+  if [ ! -f "$PAYLOAD_MANIFEST" ] || [ -L "$PAYLOAD_MANIFEST" ] || [ ! -r "$PAYLOAD_MANIFEST" ]; then
+    say "payload.manifest=missing_or_invalid"
     return 1
   fi
-  say "boot.inactive_slot=$inactive_suffix"
-  part="boot${inactive_suffix}"
-  if [ ! -b "/dev/block/by-name/$part" ]; then
-    say "boot.inactive_class=unavailable"
-    boot_ok=no
-    return 1
-  fi
-  sum=$(sha256sum "/dev/block/by-name/$part" 2>/dev/null)
-  sum=${sum%% *}
-  if [ -z "$sum" ]; then
-    say "boot.inactive_class=unavailable"
-    boot_ok=no
-    return 1
-  fi
-  boot_sha=$sum
-  if [ "$sum" = "$KNOWN_MU_SILICIUM_SHA256" ]; then
-    boot_class=mu-silicium
-  elif [ "$sum" = "$KNOWN_STOCK_BOOT_A_SHA256" ] || [ "$sum" = "$KNOWN_STOCK_BOOT_B_SHA256" ]; then
-    boot_class=stock-known
-  else
-    boot_class=unknown
-  fi
-  say "boot.inactive_sha256=$boot_sha"
-  say "boot.inactive_class=$boot_class"
-  case "$boot_class" in
-    stock-known|mu-silicium) boot_ok=yes; return 0 ;;
-    *) boot_ok=no; return 1 ;;
+  cr=$(printf '\r')
+  seen=" "
+  while IFS='=' read -r k v || [ -n "${k:-}" ]; do
+    case "$k" in ''|'#'*) continue ;; esac
+    case " $seen " in *" $k "*) say "payload.manifest.error=duplicate_key:$k"; return 1 ;; esac
+    seen="$seen$k "
+    case "$v" in *"$cr"*) say "payload.manifest.error=cr_in_file"; return 1 ;; esac
+    case "$k" in
+      PAYLOAD_ID) PAYLOAD_ID=$v ;;
+      PAYLOAD_NAME) PAYLOAD_NAME=$v ;;
+      PAYLOAD_VERSION) PAYLOAD_VERSION=$v ;;
+      PAYLOAD_VERSION_CODE) PAYLOAD_VERSION_CODE=$v ;;
+      PAYLOAD_FORMAT) PAYLOAD_FORMAT=$v ;;
+      PAYLOAD_RAW_SIZE) PAYLOAD_RAW_SIZE=$v ;;
+      PAYLOAD_RAW_SHA256) PAYLOAD_RAW_SHA256=$v ;;
+      PAYLOAD_PADDED_SIZE) PAYLOAD_PADDED_SIZE=$v ;;
+      PAYLOAD_PADDED_SHA256) PAYLOAD_PADDED_SHA256=$v ;;
+      *) say "payload.manifest.error=unknown_key:$k"; return 1 ;;
+    esac
+  done < "$PAYLOAD_MANIFEST"
+
+  valid_hex64 "$PAYLOAD_RAW_SHA256" || { say "payload.manifest.error=bad_raw_sha256"; return 1; }
+  valid_hex64 "$PAYLOAD_PADDED_SHA256" || { say "payload.manifest.error=bad_padded_sha256"; return 1; }
+  valid_uint "$PAYLOAD_RAW_SIZE" || { say "payload.manifest.error=bad_raw_size"; return 1; }
+  valid_uint "$PAYLOAD_PADDED_SIZE" || { say "payload.manifest.error=bad_padded_size"; return 1; }
+  valid_uint "$PAYLOAD_VERSION_CODE" || { say "payload.manifest.error=bad_version_code"; return 1; }
+  valid_token_value "$PAYLOAD_ID" || { say "payload.manifest.error=bad_id"; return 1; }
+  valid_token_value "$PAYLOAD_VERSION" || { say "payload.manifest.error=bad_version"; return 1; }
+  [ "$PAYLOAD_FORMAT" = "boot-v4" ] || { say "payload.manifest.error=bad_format"; return 1; }
+  [ "$PAYLOAD_RAW_SIZE" -gt 0 ] 2>/dev/null || { say "payload.manifest.error=bad_raw_size"; return 1; }
+  [ "$PAYLOAD_PADDED_SIZE" -gt 0 ] 2>/dev/null || { say "payload.manifest.error=bad_padded_size"; return 1; }
+  PAYLOAD_MANIFEST_OK=1
+  say "payload.manifest=ok id=$PAYLOAD_ID version=$PAYLOAD_VERSION"
+  return 0
+}
+
+read_slot_descriptor() {
+  suffix=$1
+  DESC_SLOT_SUFFIX=""
+  DESC_SLOT_SHA256=""
+  DESC_PAYLOAD_VERSION=""
+  DESC_RAW_SHA256=""
+  desc="$DATA_DIR/payloads/slot-${suffix#_}.env"
+  [ -f "$desc" ] && [ ! -L "$desc" ] && [ -r "$desc" ] || return 1
+  cr=$(printf '\r')
+  seen=" "
+  while IFS='=' read -r k v || [ -n "${k:-}" ]; do
+    case "$k" in ''|'#'*) continue ;; esac
+    case " $seen " in *" $k "*) return 1 ;; esac
+    seen="$seen$k "
+    case "$v" in *"$cr"*) return 1 ;; esac
+    case "$k" in
+      SLOT_SUFFIX) DESC_SLOT_SUFFIX=$v ;;
+      SLOT_SHA256) DESC_SLOT_SHA256=$v ;;
+      PAYLOAD_VERSION) DESC_PAYLOAD_VERSION=$v ;;
+      RAW_SHA256) DESC_RAW_SHA256=$v ;;
+      *) return 1 ;;
+    esac
+  done < "$desc"
+  [ "$DESC_SLOT_SUFFIX" = "$suffix" ] || return 1
+  valid_hex64 "$DESC_SLOT_SHA256" || return 1
+  valid_hex64 "$DESC_RAW_SHA256" || return 1
+  [ -n "$DESC_PAYLOAD_VERSION" ] || return 1
+  return 0
+}
+
+stock_hash_for_suffix() {
+  case "$1" in
+    _a) printf '%s' "$KNOWN_STOCK_BOOT_A_SHA256" ;;
+    _b) printf '%s' "$KNOWN_STOCK_BOOT_B_SHA256" ;;
+    *) printf '' ;;
   esac
 }
 
-audit() {
-  need_root
-  mkdir -p "$DATA_DIR" 2>/dev/null || fail "cannot create state dir"
-  chmod 700 "$DATA_DIR" 2>/dev/null || true
-  tmp="$DATA_DIR/.status.env.tmp.$$"
-  trap 'rm -f "$tmp"' EXIT INT TERM HUP
-  {
-    say "sallyport.version=0.2.0"
-    say "sallyport.mode=guarded"
-    say "sallyport.timestamp=$(date -u +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || date 2>/dev/null || echo unknown)"
-    if check_profile; then profile_ok=yes; else profile_ok=no; fi
-    inactive_slot=unknown
-    inactive_suffix=unknown
-    if check_bootctl; then bootctl_ok=yes; else bootctl_ok=no; fi
-    if check_esp; then esp_ok=yes; else esp_ok=no; fi
-    if classify_inactive_boot; then boot_ok=yes; else boot_ok=no; fi
-    if check_ota_prefs; then ota_ok=yes; else ota_ok=no; fi
-    if [ "$profile_ok" = "yes" ] && [ "$bootctl_ok" = "yes" ] && [ "$bootctl_slot_ok" = "yes" ] && [ "$esp_ok" = "yes" ] && [ "$boot_ok" = "yes" ] && [ "$ota_ok" = "yes" ]; then
-      audit_result=supported_ready
-      blocked_reason=none
-    else
-      audit_result=unsupported_or_blocked
-      blocked_reason=""
-      [ "$profile_ok" = "yes" ] || blocked_reason="$blocked_reason,profile"
-      [ "$bootctl_ok" = "yes" ] || blocked_reason="$blocked_reason,bootctl"
-      [ "$bootctl_slot_ok" = "yes" ] || blocked_reason="$blocked_reason,slot"
-      [ "$esp_ok" = "yes" ] || blocked_reason="$blocked_reason,esp"
-      [ "$boot_ok" = "yes" ] || blocked_reason="$blocked_reason,boot"
-      [ "$ota_ok" = "yes" ] || blocked_reason="$blocked_reason,ota"
-      blocked_reason=${blocked_reason#,}
+# classify_boot_slot <suffix>; sets SLOT_CLASS, SLOT_SHA, SLOT_INSTALLED_VERSION
+classify_boot_slot() {
+  suffix=$1
+  SLOT_CLASS=unknown
+  SLOT_SHA=unavailable
+  SLOT_INSTALLED_VERSION=unknown
+  part="boot${suffix}"
+  if ! is_boot_block "$(part_path "$part")"; then
+    SLOT_CLASS=unavailable
+    return 1
+  fi
+  sz=$(part_size "$part")
+  if [ "$sz" != "$EXPECTED_BOOT_SIZE" ]; then
+    SLOT_CLASS=unknown
+    return 1
+  fi
+  if ! sum=$(sha256_part "$part"); then
+    SLOT_CLASS=unavailable
+    return 1
+  fi
+  SLOT_SHA=$sum
+  expected_stock=$(stock_hash_for_suffix "$suffix")
+  if [ "$PAYLOAD_MANIFEST_OK" = "1" ] && [ "$sum" = "$PAYLOAD_PADDED_SHA256" ]; then
+    SLOT_CLASS=up-to-date
+    SLOT_INSTALLED_VERSION=$PAYLOAD_VERSION
+    return 0
+  fi
+  if [ -n "$expected_stock" ] && [ "$sum" = "$expected_stock" ]; then
+    SLOT_CLASS=stock-known
+    SLOT_INSTALLED_VERSION=stock
+    return 0
+  fi
+  if read_slot_descriptor "$suffix"; then
+    if [ "$DESC_SLOT_SHA256" = "$sum" ]; then
+      SLOT_CLASS=outdated
+      SLOT_INSTALLED_VERSION=$DESC_PAYLOAD_VERSION
+      return 0
     fi
-    say "audit.profile_ok=$profile_ok"
-    say "audit.bootctl_ok=$bootctl_ok"
-    say "audit.slot_consistent=$bootctl_slot_ok"
-    say "audit.esp_ok=$esp_ok"
-    say "audit.inactive_boot_ok=$boot_ok"
-    say "audit.ota_idle=$ota_ok"
-    say "audit.blocked_reason=$blocked_reason"
-    say "audit.result=$audit_result"
-  } > "$tmp"
-  mv "$tmp" "$STATE_FILE" || fail "cannot replace status file"
-  chmod 600 "$STATE_FILE" 2>/dev/null || true
-  trap - EXIT INT TERM HUP
-  cat "$STATE_FILE"
-  log "audit result=$audit_result blocked=$blocked_reason profile=$profile_ok bootctl=$bootctl_ok slot=$bootctl_slot_ok ota=$ota_ok"
+  fi
+  SLOT_CLASS=unknown
+  return 0
 }
 
-mount_esp_rw() {
-  esp_mnt="$DATA_DIR/mnt"
-  mkdir -p "$esp_mnt" 2>/dev/null || fail "cannot create esp mountpoint"
-  chmod 700 "$esp_mnt" 2>/dev/null || true
-  mount -t vfat -o rw,noatime /dev/block/by-name/esp "$esp_mnt" 2>/dev/null || fail "cannot mount esp rw"
+check_stock_backup() {
+  suffix=$1
+  bdir="$DATA_DIR/backups/stock"
+  bimg="$bdir/boot${suffix}.img"
+  bsha="$bdir/boot${suffix}.img.sha256"
+  BACKUP_STATE=missing
+  if [ -f "$bimg" ] && [ ! -L "$bimg" ] && [ -f "$bsha" ] && [ ! -L "$bsha" ]; then
+    rec=$(cat "$bsha" 2>/dev/null | tr -d ' \r\n')
+    actual=$(sha256_file "$bimg" 2>/dev/null) || actual=error
+    expected=$(stock_hash_for_suffix "$suffix")
+    if [ -n "$expected" ] && [ "$rec" = "$expected" ] && [ "$actual" = "$expected" ]; then
+      BACKUP_STATE=valid
+      return 0
+    fi
+    BACKUP_STATE=invalid
+    return 1
+  fi
+  if [ -f "$bimg" ] || [ -f "$bsha" ]; then
+    BACKUP_STATE=invalid
+    return 1
+  fi
+  return 1
 }
 
-umount_esp() {
-  if mountpoint -q "$DATA_DIR/mnt" 2>/dev/null; then
-    sync
-    umount "$DATA_DIR/mnt" || return 1
+ensure_stock_backup() {
+  suffix=$1
+  bdir="$DATA_DIR/backups/stock"
+  bimg="$bdir/boot${suffix}.img"
+  bsha="$bdir/boot${suffix}.img.sha256"
+  expected=$(stock_hash_for_suffix "$suffix")
+  [ -n "$expected" ] || fail "missing stock hash in profile for slot $suffix"
+  if check_stock_backup "$suffix"; then
+    return 0
+  fi
+  if [ "$BACKUP_STATE" = "invalid" ]; then
+    fail "existing stock backup for slot $suffix is invalid"
+  fi
+  classify_boot_slot "$suffix" || true
+  [ "$SLOT_CLASS" = "stock-known" ] || fail "no valid stock backup for slot $suffix and current boot is $SLOT_CLASS; refusing to overwrite"
+  [ "$SLOT_SHA" = "$expected" ] || fail "current boot slot $suffix does not match stock hash"
+  mkdir -p "$bdir" 2>/dev/null || fail "cannot create stock backup dir"
+  chmod 700 "$DATA_DIR" "$DATA_DIR/backups" "$bdir" 2>/dev/null || true
+  dd if="$(part_path "boot${suffix}")" of="$bimg" bs=4096 2>/dev/null || fail "stock backup dd failed"
+  sync
+  chmod 600 "$bimg" 2>/dev/null || true
+  actual=$(sha256_file "$bimg" 2>/dev/null) || fail "stock backup hash read failed"
+  [ "$actual" = "$expected" ] || { rm -f "$bimg"; fail "stock backup readback hash mismatch"; }
+  tmp="$bsha.tmp.$$"
+  printf '%s\n' "$expected" > "$tmp" || fail "cannot write stock backup sha"
+  sync
+  mv -f "$tmp" "$bsha" || fail "cannot rename stock backup sha"
+  chmod 600 "$bsha" 2>/dev/null || true
+  sync
+  BACKUP_STATE=valid
+  return 0
+}
+
+# ---------- ESP / boot-next ----------
+esp_mount() {
+  esp_mode=$1
+  if [ -n "$ESP_DIR_OVERRIDE" ]; then
+    [ -d "$ESP_DIR_OVERRIDE" ] || return 1
+    ESP_DIR=$ESP_DIR_OVERRIDE
+    ESP_MOUNTED=0
+    return 0
+  fi
+  mkdir -p "$ESP_MNT" 2>/dev/null || return 1
+  chmod 700 "$ESP_MNT" 2>/dev/null || true
+  if mountpoint -q "$ESP_MNT" 2>/dev/null; then
+    umount "$ESP_MNT" 2>/dev/null || return 1
+  fi
+  if [ "$esp_mode" = "rw" ]; then
+    mount -t vfat -o rw,noatime,nodev,noexec,nosuid "$ESP_DEV" "$ESP_MNT" 2>/dev/null || return 1
+  else
+    mount -t vfat -o ro,noatime,nodev,noexec,nosuid "$ESP_DEV" "$ESP_MNT" 2>/dev/null || return 1
+  fi
+  ESP_DIR=$ESP_MNT
+  ESP_MOUNTED=1
+  return 0
+}
+
+esp_unmount() {
+  if [ "$ESP_MOUNTED" = "1" ]; then
+    sync 2>/dev/null || true
+    umount "$ESP_MNT" || return 1
+    ESP_MOUNTED=0
   fi
   return 0
 }
 
-restore_boot_from_backup() {
-  dd if="$backup_img" of="/dev/block/by-name/boot${inactive_suffix}" bs=4M 2>/dev/null || return 1
-  sync
-  rb=$(sha256sum "/dev/block/by-name/boot${inactive_suffix}" 2>/dev/null)
-  rb=${rb%% *}
-  [ "$rb" = "$backup_sum" ] || return 1
+# Sets ESP_TOKEN to empty|a|b|invalid|unreadable. Assumes ESP mounted.
+read_boot_next_mounted() {
+  f="$ESP_DIR/EFI/sallyport/boot-next"
+  if [ ! -e "$f" ]; then
+    ESP_TOKEN=""
+    return 0
+  fi
+  if [ ! -f "$f" ] || [ -L "$f" ]; then
+    ESP_TOKEN=invalid
+    return 0
+  fi
+  sz=$(wc -c < "$f" 2>/dev/null) || { ESP_TOKEN=invalid; return 0; }
+  if [ "${sz:-999}" -gt 16 ] 2>/dev/null; then
+    ESP_TOKEN=invalid
+    return 0
+  fi
+  val=$(tr -d ' \t\r\n' < "$f" 2>/dev/null) || { ESP_TOKEN=invalid; return 0; }
+  case "$val" in
+    ""|a|b) ESP_TOKEN=$val ;;
+    *) ESP_TOKEN=invalid ;;
+  esac
   return 0
 }
 
-preflight_base() {
-  need_root
-  if check_profile >/dev/null 2>&1; then :; else fail "profile mismatch"; fi
-  inactive_slot=unknown
-  inactive_suffix=unknown
-  if check_bootctl >/dev/null 2>&1; then :; else fail "bootctl check failed"; fi
-  [ "$bootctl_slot_ok" = "yes" ] || fail "slot state not consistent"
-  if check_ota_prefs >/dev/null 2>&1; then :; else fail "ota busy or unknown"; fi
+write_boot_next_mounted() {
+  token=$1
+  d="$ESP_DIR/EFI/sallyport"
+  mkdir -p "$d" 2>/dev/null || return 1
+  TMP_TOKEN="$d/.boot-next.tmp.$$"
+  if [ -n "$token" ]; then
+    printf '%s\n' "$token" > "$TMP_TOKEN" 2>/dev/null || return 1
+  else
+    : > "$TMP_TOKEN" 2>/dev/null || return 1
+  fi
+  sync
+  mv -f "$TMP_TOKEN" "$d/boot-next" 2>/dev/null || return 1
+  TMP_TOKEN=""
+  sync
+  read_boot_next_mounted
+  [ "$ESP_TOKEN" = "$token" ]
 }
 
-arm() {
-  need_root
-  [ "${2:-}" = "--confirm" ] || fail "arm requires --confirm"
-  preflight_base
-  if check_esp >/dev/null 2>&1; then :; else fail "esp read failed"; fi
-  if classify_inactive_boot >/dev/null 2>&1; then :; else fail "inactive boot classification failed"; fi
-  [ "$boot_class" = "stock-known" ] || fail "inactive boot class must be stock-known (got $boot_class)"
-  case "$inactive_slot" in 0|1) ;; *) fail "invalid inactive slot";; esac
-  case "$inactive_suffix" in
-    _a) EXPECTED_BOOT_STOCK_SHA=$KNOWN_STOCK_BOOT_A_SHA256 ;;
-    _b) EXPECTED_BOOT_STOCK_SHA=$KNOWN_STOCK_BOOT_B_SHA256 ;;
-    *) fail "invalid inactive suffix" ;;
-  esac
-  img="$DATA_DIR/images/mu-silicium-pagani.img"
-  [ -f "$img" ] || fail "missing Mu-Silicium image: $img"
-  img_size=$(wc -c < "$img" 2>/dev/null | tr -d ' ')
-  [ "$img_size" = "$EXPECTED_BOOT_SIZE" ] || fail "Mu-Silicium image size mismatch (got $img_size)"
-  img_sum=$(sha256sum "$img" 2>/dev/null)
-  img_sum=${img_sum%% *}
-  [ "$img_sum" = "$KNOWN_MU_SILICIUM_SHA256" ] || fail "Mu-Silicium image sha256 mismatch (got $img_sum)"
-  backup_dir="$DATA_DIR/backups"
-  mkdir -p "$backup_dir" 2>/dev/null || fail "cannot create backup dir"
-  chmod 700 "$backup_dir" 2>/dev/null || true
-  backup_img="$backup_dir/boot${inactive_suffix}.img"
-  backup_sha="$backup_dir/boot${inactive_suffix}.img.sha256"
-  boot_sha=$(sha256sum "/dev/block/by-name/boot${inactive_suffix}" 2>/dev/null)
-  boot_sha=${boot_sha%% *}
-  [ "$boot_sha" = "$EXPECTED_BOOT_STOCK_SHA" ] || fail "current inactive boot hash unexpected"
-  if [ -f "$backup_img" ]; then
-    [ -f "$backup_sha" ] || fail "existing backup sha file missing"
-    backup_sum=$(cat "$backup_sha" 2>/dev/null | tr -d ' \r\n')
-    actual=$(sha256sum "$backup_img" 2>/dev/null)
-    actual=${actual%% *}
-    [ "$backup_sum" = "$actual" ] || fail "existing backup sha mismatch"
-    [ "$backup_sum" = "$boot_sha" ] || fail "existing backup differs from current stock boot"
-  else
-    dd if="/dev/block/by-name/boot${inactive_suffix}" of="$backup_img" bs=4M 2>/dev/null || fail "backup dd failed"
-    sync
-    chmod 600 "$backup_img" 2>/dev/null || true
-    backup_sum=$(sha256sum "$backup_img" 2>/dev/null)
-    backup_sum=${backup_sum%% *}
-    [ "$backup_sum" = "$boot_sha" ] || fail "backup readback mismatch"
-    printf '%s\n' "$backup_sum" > "$backup_sha" || fail "cannot write backup sha"
-    chmod 600 "$backup_sha" 2>/dev/null || true
-    sync
-  fi
-  mount_esp_rw
-  trap 'umount_esp 2>/dev/null || true' EXIT INT TERM HUP
-  state_path="$esp_mnt/EFI/sallyport/state.env"
-  if [ -f "$state_path" ]; then
-    existing_state=""
-    while IFS='=' read -r k v || [ -n "${k:-}" ]; do
-      [ "$k" = "state" ] && { existing_state=$v; break; }
-    done < "$state_path"
-    existing_state=$(printf '%s' "$existing_state" | tr -d '\r\n')
-    case "$existing_state" in clean|booted) ;; *) fail "refusing arm: existing ESP state=$existing_state" ;; esac
-  fi
-  dd if="$img" of="/dev/block/by-name/boot${inactive_suffix}" bs=4M 2>/dev/null || {
-    restore_boot_from_backup || true
-    fail "write boot failed"
-  }
-  sync
-  readback=$(sha256sum "/dev/block/by-name/boot${inactive_suffix}" 2>/dev/null)
-  readback=${readback%% *}
-  if [ "$readback" != "$KNOWN_MU_SILICIUM_SHA256" ]; then
-    restore_boot_from_backup || true
-    fail "boot readback hash mismatch (got $readback)"
-  fi
-  mkdir -p "$esp_mnt/EFI/sallyport" 2>/dev/null || { restore_boot_from_backup || true; fail "cannot create ESP sallyport dir"; }
-  tmp="$esp_mnt/EFI/sallyport/.state.env.tmp.$$"
-  {
-    printf 'state=armed\n'
-    printf 'target_slot=%s\n' "${inactive_suffix#_}"
-    printf 'previous_active_slot=%s\n' "${current_suffix#_}"
-    printf 'expected_uefi_sha256=%s\n' "$KNOWN_MU_SILICIUM_SHA256"
-    printf 'armed_at=%s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || date 2>/dev/null || echo unknown)"
-    printf 'device_profile=%s\n' "$PROFILE_ID"
-  } > "$tmp" || { restore_boot_from_backup || true; fail "cannot stage ESP state"; }
-  sync
-  mv -f "$tmp" "$state_path" || { restore_boot_from_backup || true; fail "cannot rename ESP state"; }
-  sync
-  bootctl_get set-active-boot-slot "$inactive_slot"
-  if [ "$BG_RC" != "0" ]; then
-    restore_boot_from_backup || true
-    printf 'state=clean\n' > "$tmp" 2>/dev/null || true
-    sync; mv -f "$tmp" "$state_path" 2>/dev/null || true; sync
-    fail "set-active-boot-slot failed (boot restored)"
-  fi
-  bootctl_get get-active-boot-slot
-  if [ "$BG_OUT" != "$inactive_slot" ]; then
-    restore_boot_from_backup || true
-    printf 'state=clean\n' > "$tmp" 2>/dev/null || true
-    sync; mv -f "$tmp" "$state_path" 2>/dev/null || true; sync
-    fail "active slot verification failed (boot restored)"
-  fi
-  trap - EXIT INT TERM HUP
-  umount_esp || fail "esp unmount failed after arm"
-  say "arm.ok target_slot=${inactive_suffix#_} previous_active_slot=${current_suffix#_} image_sha256=$KNOWN_MU_SILICIUM_SHA256 backup=$backup_img"
-  log "arm ok target=${inactive_suffix#_} prev=${current_suffix#} backup=$backup_img"
+read_boot_next_ro() {
+  ESP_TOKEN=unreadable
+  esp_mount ro || return 1
+  read_boot_next_mounted
+  esp_unmount || return 1
+  return 0
 }
 
-rearm() {
+# ---------- preflight/status ----------
+load_all_base() {
+  PROFILE_OK=0
+  if check_profile >/dev/null 2>&1; then PROFILE_OK=1; else PROFILE_OK=0; fi
+  if check_bootctl >/dev/null 2>&1; then :; else :; fi
+  if check_ota_prefs >/dev/null 2>&1; then :; else :; fi
+  if load_payload_manifest >/dev/null 2>&1; then :; else :; fi
+}
+
+preflight_write() {
   need_root
-  [ "${2:-}" = "--confirm" ] || fail "rearm requires --confirm"
-  preflight_base
-  if check_esp >/dev/null 2>&1; then :; else fail "esp read failed"; fi
-  if classify_inactive_boot >/dev/null 2>&1; then :; else fail "inactive boot classification failed"; fi
-  [ "$boot_class" = "mu-silicium" ] || fail "inactive boot is not known Mu-Silicium (got $boot_class); use arm"
-  [ "$boot_sha" = "$KNOWN_MU_SILICIUM_SHA256" ] || fail "inactive boot hash mismatch"
-  case "$inactive_slot" in 0|1) ;; *) fail "invalid inactive slot";; esac
-  case "$inactive_suffix" in
-    _a) EXPECTED_BOOT_STOCK_SHA=$KNOWN_STOCK_BOOT_A_SHA256 ;;
-    _b) EXPECTED_BOOT_STOCK_SHA=$KNOWN_STOCK_BOOT_B_SHA256 ;;
-    *) fail "invalid inactive suffix" ;;
-  esac
-  backup_dir="$DATA_DIR/backups"
-  backup_img="$backup_dir/boot${inactive_suffix}.img"
-  backup_sha="$backup_dir/boot${inactive_suffix}.img.sha256"
-  [ -f "$backup_img" ] || fail "missing backup image"
-  [ -f "$backup_sha" ] || fail "missing backup sha file"
-  backup_sum=$(cat "$backup_sha" 2>/dev/null | tr -d ' \r\n')
-  actual=$(sha256sum "$backup_img" 2>/dev/null)
-  actual=${actual%% *}
-  [ "$backup_sum" = "$actual" ] || fail "backup sha mismatch"
-  [ "$backup_sum" = "$EXPECTED_BOOT_STOCK_SHA" ] || fail "backup is not known stock image"
-  mount_esp_rw
-  state_path="$esp_mnt/EFI/sallyport/state.env"
-  prev_state="$DATA_DIR/.state.env.prev.$$"
-  tmp="$esp_mnt/EFI/sallyport/.state.env.tmp.$$"
-  rm -f "$prev_state" 2>/dev/null || true
-  if [ -f "$state_path" ]; then
-    existing_state=""
-    while IFS='=' read -r k v || [ -n "${k:-}" ]; do
-      [ "$k" = "state" ] && { existing_state=$v; break; }
-    done < "$state_path"
-    existing_state=$(printf '%s' "$existing_state" | tr -d '\r\n')
-    case "$existing_state" in clean|booted) ;; *) fail "refusing rearm: existing ESP state=$existing_state" ;; esac
-    cp "$state_path" "$prev_state" 2>/dev/null || fail "cannot save previous ESP state"
-    chmod 600 "$prev_state" 2>/dev/null || true
-  else
-    : > "$prev_state" 2>/dev/null || fail "cannot stage previous ESP state"
-    chmod 600 "$prev_state" 2>/dev/null || true
-  fi
-  trap 'umount_esp 2>/dev/null || true; rm -f "$tmp" "$prev_state" 2>/dev/null || true' EXIT INT TERM HUP
-  mkdir -p "$esp_mnt/EFI/sallyport" 2>/dev/null || fail "cannot create ESP sallyport dir"
+  acquire_lock
+  if ! check_profile >/dev/null 2>&1; then fail "profile mismatch"; fi
+  if ! check_bootctl >/dev/null 2>&1; then fail "bootctl check failed"; fi
+  [ "$SLOT_OK" = "1" ] || fail "slot state not consistent"
+  if ! check_ota_prefs >/dev/null 2>&1; then fail "ota busy or unknown"; fi
+  if ! load_payload_manifest >/dev/null 2>&1; then fail "payload manifest missing or invalid"; fi
+  [ "$PAYLOAD_PADDED_SIZE" = "$EXPECTED_BOOT_SIZE" ] || fail "payload padded size does not match boot partition size"
+  [ $((PAYLOAD_PADDED_SIZE % 4096)) -eq 0 ] || fail "payload padded size not 4K aligned"
+  return 0
+}
+
+require_payload_image_ok() {
+  [ -f "$PAYLOAD_IMAGE" ] && [ ! -L "$PAYLOAD_IMAGE" ] && [ -r "$PAYLOAD_IMAGE" ] || fail "bundled payload image missing"
+  sz=$(wc -c < "$PAYLOAD_IMAGE" 2>/dev/null | tr -d ' ') || fail "cannot read bundled payload size"
+  [ "$sz" = "$PAYLOAD_RAW_SIZE" ] || fail "bundled payload size mismatch (got $sz expected $PAYLOAD_RAW_SIZE)"
+  sum=$(sha256_file "$PAYLOAD_IMAGE" 2>/dev/null) || fail "cannot hash bundled payload"
+  [ "$sum" = "$PAYLOAD_RAW_SHA256" ] || fail "bundled payload sha256 mismatch (got $sum)"
+}
+
+write_padded_payload() {
+  part=$1
+  raw_size=$PAYLOAD_RAW_SIZE
+  padded_size=$PAYLOAD_PADDED_SIZE
+  raw_blocks=$(( (raw_size + 4095) / 4096 ))
+  total_blocks=$(( padded_size / 4096 ))
+  zero_blocks=$(( total_blocks - raw_blocks ))
+  [ "$zero_blocks" -ge 0 ] || fail "payload larger than partition"
   {
-    printf 'state=armed\n'
-    printf 'target_slot=%s\n' "${inactive_suffix#_}"
-    printf 'previous_active_slot=%s\n' "${current_suffix#_}"
-    printf 'expected_uefi_sha256=%s\n' "$KNOWN_MU_SILICIUM_SHA256"
-    printf 'armed_at=%s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || date 2>/dev/null || echo unknown)"
-    printf 'device_profile=%s\n' "$PROFILE_ID"
-  } > "$tmp" || fail "cannot stage ESP state"
+    dd if="$PAYLOAD_IMAGE" bs=4096 conv=sync 2>/dev/null
+    if [ "$zero_blocks" -gt 0 ]; then
+      dd if=/dev/zero bs=4096 count="$zero_blocks" 2>/dev/null
+    fi
+  } | dd of="$(part_path "$part")" bs=4096 2>/dev/null || return 1
   sync
-  mv -f "$tmp" "$state_path" || fail "cannot rename ESP state"
+  return 0
+}
+
+write_descriptor() {
+  suffix=$1
+  sha=$2
+  rawsha=$3
+  d="$DATA_DIR/payloads"
+  mkdir -p "$d" 2>/dev/null || fail "cannot create payload descriptor dir"
+  chmod 700 "$DATA_DIR" "$d" 2>/dev/null || true
+  tmp="$d/.slot-${suffix#_}.env.tmp.$$"
+  {
+    printf 'SLOT_SUFFIX=%s\n' "$suffix"
+    printf 'SLOT_SHA256=%s\n' "$sha"
+    printf 'PAYLOAD_VERSION=%s\n' "$PAYLOAD_VERSION"
+    printf 'PAYLOAD_VERSION_CODE=%s\n' "$PAYLOAD_VERSION_CODE"
+    printf 'PAYLOAD_ID=%s\n' "$PAYLOAD_ID"
+    printf 'RAW_SHA256=%s\n' "$rawsha"
+    printf 'INSTALLED_AT=%s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || date 2>/dev/null || echo unknown)"
+  } > "$tmp" || fail "cannot stage payload descriptor"
   sync
-  bootctl_get set-active-boot-slot "$inactive_slot"
+  mv -f "$tmp" "$d/slot-${suffix#_}.env" || fail "cannot install payload descriptor"
+  chmod 600 "$d/slot-${suffix#_}.env" 2>/dev/null || true
+  sync
+}
+
+# ---------- status/audit ----------
+do_status() {
+  json=0
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --json) json=1 ;;
+      *) usage_error "status: unknown option $1" ;;
+    esac
+    shift
+  done
+  need_root
+  acquire_lock
+  if [ "$json" = "1" ]; then QUIET=1; else QUIET=0; fi
+
+  check_profile || true
+  check_bootctl || true
+  check_ota_prefs || true
+  load_payload_manifest || true
+
+  ESP_TOKEN=unreadable
+  ESP_OK=0
+  if read_boot_next_ro; then
+    ESP_OK=1
+  fi
+
+  PAYLOAD_TARGET_SLOT=error
+  PAYLOAD_CLASS=error
+  PAYLOAD_INSTALLED_VERSION=unknown
+  if [ "$BOOTCTL_OK" = "1" ]; then
+    PAYLOAD_TARGET_SLOT=$OTHER_SLOT_LETTER
+    classify_boot_slot "$OTHER_SUFFIX" || true
+    PAYLOAD_CLASS=$SLOT_CLASS
+    PAYLOAD_INSTALLED_VERSION=$SLOT_INSTALLED_VERSION
+  fi
+  if check_stock_backup _a; then BACKUP_A=$BACKUP_STATE; else BACKUP_A=$BACKUP_STATE; fi
+  if check_stock_backup _b; then BACKUP_B=$BACKUP_STATE; else BACKUP_B=$BACKUP_STATE; fi
+
+  blocked=""
+  [ "$PROFILE_OK" = "1" ] || blocked="$blocked,profile"
+  [ "$BOOTCTL_OK" = "1" ] || blocked="$blocked,bootctl"
+  [ "$SLOT_OK" = "1" ] || blocked="$blocked,slot"
+  [ "$ESP_OK" = "1" ] || blocked="$blocked,esp"
+  [ "$OTA_OK" = "1" ] || blocked="$blocked,ota"
+  [ "$PAYLOAD_MANIFEST_OK" = "1" ] || blocked="$blocked,manifest"
+  if [ "$blocked" = "" ]; then
+    AUDIT_RESULT=supported_ready
+    BLOCKED_REASON=none
+  else
+    AUDIT_RESULT=unsupported_or_blocked
+    BLOCKED_REASON=${blocked#,}
+  fi
+
+  if [ "$json" = "1" ]; then
+    jbool() { if [ "$1" = "1" ] || [ "$1" = "yes" ]; then printf 'true'; else printf 'false'; fi; }
+    printf '{"version":"%s","profileOk":%s,"profileId":"%s","currentSlot":"%s","activeSlot":"%s","otherSlot":"%s","activeMatchesCurrent":%s,"bootNext":"%s","payloadId":"%s","payloadVersion":"%s","payloadTargetSlot":"%s","payloadClass":"%s","payloadInstalledVersion":"%s","otaState":"%s","auditResult":"%s","blockedReason":"%s","stockBackupA":"%s","stockBackupB":"%s"}\n' \
+      "$VERSION" "$(jbool "$PROFILE_OK")" "${PROFILE_ID:-error}" \
+      "${CURRENT_SLOT_LETTER:-error}" "${ACTIVE_SLOT_LETTER:-error}" "${OTHER_SLOT_LETTER:-error}" \
+      "$(jbool "$ACTIVE_MATCHES_CURRENT")" "$ESP_TOKEN" \
+      "${PAYLOAD_ID:-error}" "${PAYLOAD_VERSION:-error}" "$PAYLOAD_TARGET_SLOT" \
+      "$PAYLOAD_CLASS" "$PAYLOAD_INSTALLED_VERSION" \
+      "$(if [ "$OTA_OK" = "1" ]; then printf idle; else printf busy_or_unknown; fi)" \
+      "$AUDIT_RESULT" "$BLOCKED_REASON" "$BACKUP_A" "$BACKUP_B"
+    return 0
+  fi
+
+  QUIET=0
+  say "sallyport.version=$VERSION"
+  say "sallyport.mode=guarded"
+  say "profile.id=$PROFILE_ID"
+  say "profile.match=$([ "$PROFILE_OK" = "1" ] && echo yes || echo no)"
+  say "bootctl.current_slot=$CURRENT_SLOT_LETTER"
+  say "bootctl.current_suffix=$(prop ro.boot.slot_suffix)"
+  say "bootctl.active_slot=$ACTIVE_SLOT_LETTER"
+  say "bootctl.active_matches_current=$ACTIVE_MATCHES_CURRENT"
+  say "bootctl.merge_status=$MERGE_STATUS"
+  say "slot.current=$CURRENT_SLOT_LETTER"
+  say "slot.other=$OTHER_SLOT_LETTER"
+  say "esp.mount=$([ "$ESP_OK" = "1" ] && echo ok || echo unavailable)"
+  if [ -z "$ESP_TOKEN" ]; then say "esp.boot_next=empty"; else say "esp.boot_next=$ESP_TOKEN"; fi
+  say "payload.manifest=$([ "$PAYLOAD_MANIFEST_OK" = "1" ] && echo ok || echo invalid)"
+  say "payload.id=$PAYLOAD_ID"
+  say "payload.version=$PAYLOAD_VERSION"
+  say "payload.target_slot=$PAYLOAD_TARGET_SLOT"
+  say "payload.class=$PAYLOAD_CLASS"
+  say "payload.installed_version=$PAYLOAD_INSTALLED_VERSION"
+  say "backup.stock.a=$BACKUP_A"
+  say "backup.stock.b=$BACKUP_B"
+  say "ota.state=$([ "$OTA_OK" = "1" ] && echo idle || echo busy_or_unknown)"
+  say "audit.profile_ok=$([ "$PROFILE_OK" = "1" ] && echo yes || echo no)"
+  say "audit.bootctl_ok=$([ "$BOOTCTL_OK" = "1" ] && echo yes || echo no)"
+  say "audit.slot_consistent=$([ "$SLOT_OK" = "1" ] && echo yes || echo no)"
+  say "audit.esp_ok=$([ "$ESP_OK" = "1" ] && echo yes || echo no)"
+  say "audit.ota_idle=$([ "$OTA_OK" = "1" ] && echo yes || echo no)"
+  say "audit.manifest_ok=$([ "$PAYLOAD_MANIFEST_OK" = "1" ] && echo yes || echo no)"
+  say "audit.blocked_reason=$BLOCKED_REASON"
+  say "audit.result=$AUDIT_RESULT"
+  log "status result=$AUDIT_RESULT blocked=$BLOCKED_REASON payload=$PAYLOAD_CLASS boot_next=${ESP_TOKEN:-unreadable}"
+}
+
+# ---------- payload update ----------
+do_payload_status() {
+  need_root
+  acquire_lock
+  check_profile >/dev/null 2>&1 || fail "profile mismatch"
+  check_bootctl >/dev/null 2>&1 || fail "bootctl check failed"
+  load_payload_manifest || fail "payload manifest missing or invalid"
+  classify_boot_slot "$OTHER_SUFFIX" || true
+  say "payload.target_slot=$OTHER_SLOT_LETTER"
+  say "payload.class=$SLOT_CLASS"
+  say "payload.installed_version=$SLOT_INSTALLED_VERSION"
+  say "payload.bundled_id=$PAYLOAD_ID"
+  say "payload.bundled_version=$PAYLOAD_VERSION"
+  say "payload.bundled_sha256=$PAYLOAD_PADDED_SHA256"
+  if check_stock_backup "$OTHER_SUFFIX"; then say "backup.stock.other=valid"; else say "backup.stock.other=$BACKUP_STATE"; fi
+}
+
+do_payload_update() {
+  if [ "$ACTIVE_MATCHES_CURRENT" != "yes" ]; then
+    fail "active/current slot mismatch (pending boot-next?); resolve boot state first"
+  fi
+  require_payload_image_ok
+  suffix=$OTHER_SUFFIX
+  part="boot${suffix}"
+  say "payload.update target_slot=$OTHER_SLOT_LETTER"
+  ensure_stock_backup "$suffix"
+  if ! write_padded_payload "$part"; then
+    fail "payload write failed"
+  fi
+  sync
+  actual=$(sha256_part "$part" 2>/dev/null) || actual=error
+  if [ "$actual" != "$PAYLOAD_PADDED_SHA256" ]; then
+    fail "payload readback hash mismatch (got $actual expected $PAYLOAD_PADDED_SHA256)"
+  fi
+  write_descriptor "$suffix" "$actual" "$PAYLOAD_RAW_SHA256"
+  say "payload.update.ok target_slot=$OTHER_SLOT_LETTER version=$PAYLOAD_VERSION sha256=$actual active_slot=${ACTIVE_SLOT_LETTER}"
+  log "payload update ok target=${OTHER_SLOT_LETTER} version=$PAYLOAD_VERSION sha256=$actual"
+}
+
+# ---------- boot one-time/switch ----------
+do_boot() {
+  mode=""
+  confirm=0
+  allow_outdated=0
+  if [ $# -gt 0 ]; then
+    case "$1" in one-time|switch) mode=$1; shift ;; *) usage_error "boot: first argument must be one-time or switch" ;; esac
+  else
+    usage_error "boot: missing mode"
+  fi
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --confirm) confirm=1 ;;
+      --allow-outdated) allow_outdated=1 ;;
+      *) usage_error "boot: unknown option $1" ;;
+    esac
+    shift
+  done
+  [ "$confirm" = "1" ] || fail "boot $mode requires --confirm"
+  need_root
+  acquire_lock
+  if ! check_profile >/dev/null 2>&1; then fail "profile mismatch"; fi
+  if ! check_bootctl >/dev/null 2>&1; then fail "bootctl check failed"; fi
+  [ "$SLOT_OK" = "1" ] || fail "slot state not consistent"
+  if ! check_ota_prefs >/dev/null 2>&1; then fail "ota busy or unknown"; fi
+  if ! load_payload_manifest >/dev/null 2>&1; then fail "payload manifest missing or invalid"; fi
+  [ "$PAYLOAD_PADDED_SIZE" = "$EXPECTED_BOOT_SIZE" ] || fail "payload padded size does not match boot partition size"
+
+  classify_boot_slot "$OTHER_SUFFIX" || true
+  case "$SLOT_CLASS" in
+    up-to-date) : ;;
+    outdated)
+      if [ "$allow_outdated" != "1" ]; then
+        fail "target slot $OTHER_SUFFIX payload is outdated (installed=$SLOT_INSTALLED_VERSION bundled=$PAYLOAD_VERSION); run payload update or pass --allow-outdated"
+      fi
+      say "payload.warning=outdated installed=$SLOT_INSTALLED_VERSION bundled=$PAYLOAD_VERSION"
+      log "boot warning target=${OTHER_SLOT_LETTER} payload outdated installed=$SLOT_INSTALLED_VERSION bundled=$PAYLOAD_VERSION"
+      ;;
+    *)
+      fail "target slot $OTHER_SUFFIX has no current Mu-Silicium payload (class=$SLOT_CLASS); run sallyportctl payload update --confirm"
+      ;;
+  esac
+
+  old_active=$ACTIVE_SLOT_NUM
+  old_active_letter=$ACTIVE_SLOT_LETTER
+  prev_token=""
+  if read_boot_next_ro; then
+    case "$ESP_TOKEN" in
+      ""|a|b) prev_token=$ESP_TOKEN ;;
+      *) prev_token="" ;;
+    esac
+  else
+    fail "esp read failed"
+  fi
+
+  if ! esp_mount rw; then fail "cannot mount esp rw"; fi
+  if [ "$mode" = "one-time" ]; then
+    token=$CURRENT_SLOT_LETTER
+  else
+    token=""
+  fi
+  if ! write_boot_next_mounted "$token"; then
+    fail "cannot write boot-next token"
+  fi
+  bootctl_get set-active-boot-slot "$OTHER_SLOT_NUM"
   set_rc=$BG_RC
   bootctl_get get-active-boot-slot
   active_after=$BG_OUT
-  if [ "$set_rc" != "0" ] || [ "$active_after" != "$inactive_slot" ]; then
-    if [ "$active_after" != "$current_slot" ]; then
-      bootctl_get set-active-boot-slot "$current_slot" >/dev/null 2>&1 || true
-    fi
-    if [ -s "$prev_state" ]; then
-      cp "$prev_state" "$tmp" 2>/dev/null && sync && mv -f "$tmp" "$state_path" 2>/dev/null || true
-    else
-      printf 'state=clean\n' > "$tmp" 2>/dev/null || true
-      sync; mv -f "$tmp" "$state_path" 2>/dev/null || true
-    fi
-    sync
-    fail "rearm slot switch failed (state restored, boot untouched)"
+  if [ "$set_rc" != "0" ] || [ "$active_after" != "$OTHER_SLOT_NUM" ]; then
+    log "boot $mode failed to switch slot (set_rc=$set_rc active_after=$active_after)"
+    bootctl_get set-active-boot-slot "$old_active" >/dev/null 2>&1 || true
+    write_boot_next_mounted "$prev_token" >/dev/null 2>&1 || true
+    esp_unmount >/dev/null 2>&1 || true
+    fail "set-active-boot-slot failed; attempted rollback to slot $old_active_letter"
   fi
-  trap - EXIT INT TERM HUP
-  umount_esp || fail "esp unmount failed after rearm"
-  rm -f "$prev_state" 2>/dev/null || true
-  say "rearm.ok target_slot=${inactive_suffix#_} previous_active_slot=${current_suffix#_} image_sha256=$KNOWN_MU_SILICIUM_SHA256 backup=$backup_img boot_write=skipped"
-  log "rearm ok target=${inactive_suffix#_} prev=${current_suffix#_} boot_write=skipped backup=$backup_img"
+  ESP_TOKEN=""
+  esp_unmount || fail "esp unmount failed after boot $mode"
+  say "boot.ok mode=$mode target_slot=$OTHER_SLOT_LETTER token=${token:-empty} active_slot=${ACTIVE_SLOT_LETTER} reboot_required=yes"
+  log "boot ok mode=$mode target=${OTHER_SLOT_LETTER} token=${token:-empty} current=${CURRENT_SLOT_LETTER} old_active=$old_active_letter"
 }
 
-restore() {
+# ---------- agent (run once after boot completed) ----------
+do_agent() {
   need_root
-  [ "${2:-}" = "--confirm" ] || fail "restore requires --confirm"
-  preflight_base
-  if check_esp >/dev/null 2>&1; then :; else fail "esp read failed"; fi
-  if classify_inactive_boot >/dev/null 2>&1; then :; else fail "inactive boot classification failed"; fi
-  case "$inactive_slot" in 0|1) ;; *) fail "invalid inactive slot";; esac
-  case "$inactive_suffix" in
-    _a) EXPECTED_BOOT_STOCK_SHA=$KNOWN_STOCK_BOOT_A_SHA256 ;;
-    _b) EXPECTED_BOOT_STOCK_SHA=$KNOWN_STOCK_BOOT_B_SHA256 ;;
-    *) fail "invalid inactive suffix" ;;
+  acquire_lock
+  if ! check_profile >/dev/null 2>&1; then fail "agent: profile mismatch"; fi
+  if ! check_bootctl >/dev/null 2>&1; then fail "agent: bootctl check failed"; fi
+  [ "$SLOT_OK" = "1" ] || fail "agent: slot state not consistent"
+  if ! check_ota_prefs >/dev/null 2>&1; then fail "agent: ota busy or unknown"; fi
+
+  echo "" >/dev/null
+  if ! read_boot_next_ro; then fail "agent: cannot read boot-next"; fi
+  case "$ESP_TOKEN" in
+    "")
+      log "agent noop current=${CURRENT_SLOT_LETTER} active=${ACTIVE_SLOT_LETTER} boot_next=empty"
+      say "agent.ok action=none boot_next=empty current_slot=$CURRENT_SLOT_LETTER active_slot=$ACTIVE_SLOT_LETTER"
+      return 0
+      ;;
+    a|b) token=$ESP_TOKEN ;;
+    invalid)
+      log "agent refused: invalid boot-next token"
+      fail "agent: invalid boot-next token; refusing to modify active slot"
+      ;;
+    *)
+      fail "agent: unreadable boot-next"
+      ;;
   esac
-  backup_dir="$DATA_DIR/backups"
-  backup_img="$backup_dir/boot${inactive_suffix}.img"
-  backup_sha="$backup_dir/boot${inactive_suffix}.img.sha256"
-  [ -f "$backup_img" ] || fail "missing backup image"
-  [ -f "$backup_sha" ] || fail "missing backup sha file"
-  backup_sum=$(cat "$backup_sha" 2>/dev/null | tr -d ' \r\n')
-  actual=$(sha256sum "$backup_img" 2>/dev/null)
-  actual=${actual%% *}
-  [ "$backup_sum" = "$actual" ] || fail "backup sha mismatch"
-  [ "$backup_sum" = "$EXPECTED_BOOT_STOCK_SHA" ] || fail "backup is not known stock image"
-  if [ "$boot_class" = "stock-known" ]; then
-    say "restore.ok target_slot=${inactive_suffix#_} already stock-known"
-    return 0
+
+  if ! esp_mount rw; then fail "agent: cannot mount esp rw"; fi
+  read_boot_next_mounted
+  if [ "$ESP_TOKEN" != "$token" ]; then
+    esp_unmount >/dev/null 2>&1 || true
+    fail "agent: boot-next changed during operation"
   fi
-  [ "$boot_class" = "mu-silicium" ] || fail "refusing restore: inactive boot class=$boot_class"
-  mount_esp_rw
-  trap 'umount_esp 2>/dev/null || true' EXIT INT TERM HUP
-  dd if="$backup_img" of="/dev/block/by-name/boot${inactive_suffix}" bs=4M 2>/dev/null || fail "restore dd failed"
-  sync
-  readback=$(sha256sum "/dev/block/by-name/boot${inactive_suffix}" 2>/dev/null)
-  readback=${readback%% *}
-  [ "$readback" = "$backup_sum" ] || fail "restore readback mismatch (got $readback)"
-  mkdir -p "$esp_mnt/EFI/sallyport" 2>/dev/null || fail "cannot create ESP sallyport dir"
-  tmp="$esp_mnt/EFI/sallyport/.state.env.tmp.$$"
-  printf 'state=clean\n' > "$tmp" || fail "cannot write clean state"
-  sync
-  mv -f "$tmp" "$esp_mnt/EFI/sallyport/state.env" || fail "cannot replace state with clean"
-  sync
-  trap - EXIT INT TERM HUP
-  umount_esp || fail "esp unmount failed after restore"
-  say "restore.ok target_slot=${inactive_suffix#_} restored_sha256=$backup_sum"
-  log "restore ok target=${inactive_suffix#_} sha=$backup_sum"
+  case "$token" in
+    a) target_num=0; target_letter=a ;;
+    b) target_num=1; target_letter=b ;;
+  esac
+  bootctl_get set-active-boot-slot "$target_num"
+  set_rc=$BG_RC
+  bootctl_get get-active-boot-slot
+  active_after=$BG_OUT
+  if [ "$set_rc" != "0" ] || [ "$active_after" != "$target_num" ]; then
+    log "agent failed to apply token=$token set_rc=$set_rc active_after=$active_after"
+    esp_unmount >/dev/null 2>&1 || true
+    fail "agent: failed to apply boot-next token $token (token preserved for next boot)"
+  fi
+  if ! write_boot_next_mounted ""; then
+    log "agent applied token=$token but failed to clear boot-next"
+    esp_unmount >/dev/null 2>&1 || true
+    fail "agent: applied token $token but failed to clear boot-next"
+  fi
+  esp_unmount || fail "agent: esp unmount failed"
+  say "agent.ok action=apply token=$token target_slot=$target_letter active_slot=$target_letter current_slot=$CURRENT_SLOT_LETTER"
+  log "agent apply ok token=$token current=${CURRENT_SLOT_LETTER} active=$target_letter"
 }
 
-case "${1:-status}" in
+# ---------- decommission ----------
+do_decommission() {
+  confirm=0
+  while [ $# -gt 0 ]; do
+    case "$1" in --confirm) confirm=1 ;; *) usage_error "decommission: unknown option $1" ;; esac
+    shift
+  done
+  [ "$confirm" = "1" ] || fail "decommission requires --confirm"
+  need_root
+  acquire_lock
+  if ! check_profile >/dev/null 2>&1; then fail "profile mismatch"; fi
+  if ! check_bootctl >/dev/null 2>&1; then fail "bootctl check failed"; fi
+  [ "$SLOT_OK" = "1" ] || fail "slot state not consistent"
+  if ! check_ota_prefs >/dev/null 2>&1; then fail "ota busy or unknown"; fi
+  if [ "$ACTIVE_MATCHES_CURRENT" != "yes" ]; then
+    fail "active/current slot mismatch; resolve boot state first"
+  fi
+
+  suffix=$OTHER_SUFFIX
+  expected=$(stock_hash_for_suffix "$suffix")
+  [ -n "$expected" ] || fail "missing stock hash for slot $suffix"
+  bdir="$DATA_DIR/backups/stock"
+  bimg="$bdir/boot${suffix}.img"
+  classify_boot_slot "$suffix" || true
+  if [ "$SLOT_CLASS" = "stock-known" ] && [ "$SLOT_SHA" = "$expected" ]; then
+    say "decommission.boot=already_stock"
+  else
+    check_stock_backup "$suffix" || fail "stock backup missing or invalid for slot $suffix"
+    dd if="$bimg" of="$(part_path "boot${suffix}")" bs=4096 2>/dev/null || fail "decommission dd failed"
+    sync
+    actual=$(sha256_part "boot${suffix}" 2>/dev/null) || actual=error
+    [ "$actual" = "$expected" ] || fail "decommission readback mismatch (got $actual expected $expected)"
+  fi
+
+  if ! esp_mount rw; then fail "cannot mount esp rw"; fi
+  if ! write_boot_next_mounted ""; then
+    esp_unmount >/dev/null 2>&1 || true
+    fail "cannot clear boot-next"
+  fi
+  esp_unmount || fail "esp unmount failed after decommission"
+  rm -f "$DATA_DIR/payloads/slot-${suffix#_}.env" 2>/dev/null || true
+  say "decommission.ok target_slot=$OTHER_SLOT_LETTER restored_stock_sha256=$expected active_slot=$ACTIVE_SLOT_LETTER"
+  log "decommission ok target=${OTHER_SLOT_LETTER} stock_sha=$expected"
+}
+
+# ---------- profile/version ----------
+do_profile() {
+  need_root
+  if check_profile; then exit 0; else exit 1; fi
+}
+
+cmd=${1:-status}
+if [ $# -gt 0 ]; then shift; fi
+case "$cmd" in
   version)
-    say "sallyport 0.2.0"
+    if [ $# -gt 0 ]; then usage_error "version takes no arguments"; fi
+    say "sallyport $VERSION"
+    ;;
+  help|-h|--help)
+    usage
     ;;
   status|audit)
-    audit
+    do_status "$@"
     ;;
   profile)
-    need_root
-    check_profile
+    if [ $# -gt 0 ]; then usage_error "profile takes no arguments"; fi
+    do_profile
     ;;
-  arm)
-    arm "$@"
+  payload)
+    sub=${1:-status}
+    if [ $# -gt 0 ]; then shift; fi
+    case "$sub" in
+      status)
+        if [ $# -gt 0 ]; then usage_error "payload status takes no arguments"; fi
+        do_payload_status
+        ;;
+      update)
+        confirm=0
+        while [ $# -gt 0 ]; do
+          case "$1" in --confirm) confirm=1 ;; *) usage_error "payload update: unknown option $1" ;; esac
+          shift
+        done
+        [ "$confirm" = "1" ] || fail "payload update requires --confirm"
+        preflight_write
+        do_payload_update
+        ;;
+      *) usage_error "payload: unknown subcommand $sub" ;;
+    esac
     ;;
-  rearm)
-    rearm "$@"
+  boot)
+    do_boot "$@"
     ;;
-  restore)
-    restore "$@"
+  agent)
+    if [ $# -gt 0 ]; then usage_error "agent takes no arguments"; fi
+    do_agent
     ;;
-  disarm)
-    need_root
-    say "SALLYPORT_STOP: disarm is not implemented; use restore --confirm"
-    exit 2
+  decommission)
+    do_decommission "$@"
+    ;;
+  arm|rearm|restore|disarm)
+    fail "obsolete command '$cmd'; use 'payload update --confirm', 'boot one-time|switch --confirm', or 'decommission --confirm'"
     ;;
   *)
-    say "Usage: sallyportctl status|audit|profile|version|arm|rearm|restore"
-    say "arm/rearm/restore require --confirm and a matching pagani profile."
-    exit 64
+    usage_error "unknown command $cmd"
     ;;
 esac

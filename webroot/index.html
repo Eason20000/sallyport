@@ -1,0 +1,47 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; font-src 'self'; img-src 'self' data:">
+  <title>Sallyport</title>
+  <link rel="stylesheet" href="mdui.css">
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <main class="page">
+    <header class="app-bar">
+      <div>
+        <h1>Sallyport</h1>
+        <p class="subtitle">Android ↔ UEFI boot slot companion</p>
+      </div>
+      <mdui-button id="refresh" variant="tonal">Refresh</mdui-button>
+    </header>
+
+    <mdui-card id="banner" class="banner">Loading status…</mdui-card>
+
+    <mdui-card class="section">
+      <h2>Status</h2>
+      <mdui-list id="status-list" aria-live="polite"></mdui-list>
+    </mdui-card>
+
+    <mdui-card class="section actions">
+      <h2>Actions</h2>
+      <mdui-button id="update-payload" variant="filled">Update UEFI payload</mdui-button>
+      <mdui-button id="boot-once" variant="filled">Boot UEFI once</mdui-button>
+      <mdui-button id="boot-switch" variant="outlined">Switch to UEFI</mdui-button>
+      <mdui-button id="decommission" variant="tonal" class="danger">Decommission / restore stock</mdui-button>
+      <mdui-button id="reboot" variant="text">Reboot</mdui-button>
+      <p class="hint">One-time writes a boot-next token; Switch clears it and keeps the other slot active. Every write needs explicit confirmation.</p>
+    </mdui-card>
+
+    <mdui-card class="section">
+      <h2>Output</h2>
+      <pre id="output">No action yet.</pre>
+    </mdui-card>
+  </main>
+  <script src="mdui.global.js"></script>
+  <script src="kernelsu.js"></script>
+  <script src="app.js"></script>
+</body>
+</html>

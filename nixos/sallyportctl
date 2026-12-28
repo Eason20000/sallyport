@@ -1,0 +1,306 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-only
+# Sallyport NixOS-side manager: consume ESP boot-next token (empty/a/b) and
+# switch active slot with patched qbootctl. NixOS does not validate Android
+# payloads; it only applies valid boot-next tokens.
+set -u
+umask 077
+
+VERSION=0.3.0
+
+case "${SALLYPORT_BOOT_DIR:-/boot}" in
+  *[!A-Za-z0-9._/-]*)
+    echo "SALLYPORT_ERROR: invalid boot dir" >&2
+    exit 1
+    ;;
+esac
+BOOT_DIR=${SALLYPORT_BOOT_DIR:-/boot}
+STATE_DIR=${SALLYPORT_STATE_DIR:-/run/sallyport}
+QBOOTCTL=${SALLYPORT_QBOOTCTL:-qbootctl}
+TOKEN_FILE="$BOOT_DIR/EFI/sallyport/boot-next"
+BOOT_SLOT_FILE="$STATE_DIR/boot-slot"
+LOG_FILE="$STATE_DIR/sallyport.log"
+
+say() { printf '%s\n' "$*"; }
+log() {
+  mkdir -p "$STATE_DIR" 2>/dev/null || true
+  ts=$(date -u +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || date 2>/dev/null || echo unknown)
+  printf '%s %s\n' "$ts" "$*" >> "$LOG_FILE" 2>/dev/null || true
+}
+fail() {
+  say "SALLYPORT_ERROR: $*"
+  log "ERROR: $*"
+  exit 1
+}
+need_root() {
+  if [ "${SALLYPORT_ALLOW_NONROOT:-0}" = "1" ]; then
+    return 0
+  fi
+  uid=$(id -u 2>/dev/null || echo unknown)
+  [ "$uid" = "0" ] || fail "root required (uid=$uid)"
+}
+usage() {
+  cat <<'EOF'
+Usage: sallyportctl <command>
+
+  status
+  agent
+  boot one-time --confirm
+  boot switch --confirm
+  version
+EOF
+}
+
+# Quote output: qbootctl -c/-a prints "Current slot: _a" / "Active slot: _a".
+parse_qslot() {
+  val=$1
+  val=$(printf '%s' "$val" | tr -d '\r\n')
+  val=${val##*: }
+  val=${val##* }
+  case "$val" in
+    _a|a) printf 'a' ;;
+    _b|b) printf 'b' ;;
+    *) printf 'error' ;;
+  esac
+}
+
+qbootctl_run() {
+  if command -v timeout >/dev/null 2>&1; then
+    qout=$(timeout 15 "$QBOOTCTL" "$@" 2>>"$LOG_FILE")
+    qrc=$?
+  else
+    qout=$("$QBOOTCTL" "$@" 2>>"$LOG_FILE")
+    qrc=$?
+  fi
+}
+
+qbootctl_active_slot() {
+  qbootctl_run -a || { printf 'error'; return 1; }
+  parse_qslot "$qout"
+}
+
+qbootctl_current_slot() {
+  qbootctl_run -c || { printf 'error'; return 1; }
+  parse_qslot "$qout"
+}
+
+slot_letter_to_num() {
+  case "$1" in a) printf '0' ;; b) printf '1' ;; *) return 1 ;; esac
+}
+
+write_boot_slot_cache() {
+  letter=$1
+  case "$letter" in a|b) ;; *) return 1 ;; esac
+  mkdir -p "$STATE_DIR" 2>/dev/null || return 1
+  tmp="$STATE_DIR/.boot-slot.tmp.$$"
+  printf '%s\n' "$letter" > "$tmp" 2>/dev/null || return 1
+  sync
+  mv -f "$tmp" "$BOOT_SLOT_FILE" 2>/dev/null || return 1
+  sync
+  return 0
+}
+
+read_boot_slot_cache() {
+  if [ -f "$BOOT_SLOT_FILE" ] && [ ! -L "$BOOT_SLOT_FILE" ]; then
+    v=$(tr -d ' \r\n' < "$BOOT_SLOT_FILE" 2>/dev/null) || v=error
+    case "$v" in a|b) printf '%s' "$v"; return 0 ;; esac
+  fi
+  printf 'error'
+  return 1
+}
+
+read_token() {
+  if [ ! -e "$TOKEN_FILE" ]; then
+    TOKEN=""
+    return 0
+  fi
+  if [ ! -f "$TOKEN_FILE" ] || [ -L "$TOKEN_FILE" ]; then
+    TOKEN=invalid
+    return 0
+  fi
+  sz=$(wc -c < "$TOKEN_FILE" 2>/dev/null) || { TOKEN=invalid; return 0; }
+  if [ "${sz:-999}" -gt 16 ] 2>/dev/null; then
+    TOKEN=invalid
+    return 0
+  fi
+  v=$(tr -d ' \t\r\n' < "$TOKEN_FILE" 2>/dev/null) || { TOKEN=invalid; return 0; }
+  case "$v" in
+    ""|a|b) TOKEN=$v ;;
+    *) TOKEN=invalid ;;
+  esac
+  return 0
+}
+
+write_token() {
+  token=$1
+  d="$BOOT_DIR/EFI/sallyport"
+  mkdir -p "$d" 2>/dev/null || return 1
+  tmp="$d/.boot-next.tmp.$$"
+  if [ -n "$token" ]; then
+    printf '%s\n' "$token" > "$tmp" 2>/dev/null || return 1
+  else
+    : > "$tmp" 2>/dev/null || return 1
+  fi
+  sync
+  mv -f "$tmp" "$d/boot-next" 2>/dev/null || return 1
+  sync
+  read_token
+  [ "$TOKEN" = "$token" ]
+}
+
+record_booted_slot() {
+  active=$1
+  current=$2
+  if [ "$current" != "error" ]; then
+    write_boot_slot_cache "$current" || true
+    BOOTED_SLOT=$current
+  elif [ "$active" != "error" ]; then
+    write_boot_slot_cache "$active" || true
+    BOOTED_SLOT=$active
+  else
+    BOOTED_SLOT=error
+  fi
+}
+
+do_agent() {
+  need_root
+  mkdir -p "$STATE_DIR" 2>/dev/null || fail "cannot create state dir"
+  active_before=$(qbootctl_active_slot || printf 'error')
+  current_before=$(qbootctl_current_slot || printf 'error')
+  record_booted_slot "$active_before" "$current_before"
+  [ "$BOOTED_SLOT" != "error" ] || fail "agent: cannot determine current/active slot"
+  log "agent boot slot=$BOOTED_SLOT active_before=$active_before current_before=$current_before"
+
+  read_token
+  case "$TOKEN" in
+    "")
+      say "agent.ok action=none boot_next=empty booted_slot=$BOOTED_SLOT active_slot=$active_before"
+      log "agent noop booted_slot=$BOOTED_SLOT active=$active_before"
+      return 0
+      ;;
+    a|b)
+      token=$TOKEN
+      ;;
+    invalid)
+      log "agent refused invalid boot-next token"
+      fail "agent: invalid boot-next token; refusing to modify active slot"
+      ;;
+    *)
+      fail "agent: unreadable boot-next token"
+      ;;
+  esac
+
+  target_num=$(slot_letter_to_num "$token")
+  qbootctl_run -s "$token"
+  if [ "$qrc" != "0" ]; then
+    log "agent qbootctl set-active slot=$token failed rc=$qrc output=$qout"
+    fail "agent: qbootctl set-active slot $token failed (token preserved)"
+  fi
+  active_after=$(qbootctl_active_slot || printf 'error')
+  if [ "$active_after" != "$token" ]; then
+    log "agent active verification failed expected=$token actual=$active_after"
+    fail "agent: active slot verification failed (token preserved)"
+  fi
+  if ! write_token ""; then
+    log "agent applied token=$token but failed to clear boot-next"
+    fail "agent: applied token $token but failed to clear boot-next"
+  fi
+  say "agent.ok action=apply token=$token active_slot=$active_after booted_slot=$BOOTED_SLOT"
+  log "agent apply ok token=$token active=$active_after booted_slot=$BOOTED_SLOT"
+}
+
+do_status() {
+  need_root
+  booted=$(read_boot_slot_cache || printf 'error')
+  active=$(qbootctl_active_slot || printf 'error')
+  read_token
+  token_out=${TOKEN:-empty}
+  say "sallyport.version=$VERSION"
+  say "uefi.booted_slot=$booted"
+  say "uefi.active_slot=$active"
+  say "esp.boot_next=$token_out"
+  log "status booted=$booted active=$active boot_next=$token_out"
+}
+
+do_boot() {
+  mode=""
+  confirm=0
+  case "${1:-}" in
+    one-time|switch) mode=$1; shift ;;
+    *) printf 'Usage: sallyportctl boot one-time|switch --confirm\n' >&2; exit 64 ;;
+  esac
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --confirm) confirm=1 ;;
+      *) printf 'SALLYPORT_ERROR: unknown option %s\n' "$1" >&2; exit 64 ;;
+    esac
+    shift
+  done
+  [ "$confirm" = "1" ] || fail "boot $mode requires --confirm"
+  need_root
+  mkdir -p "$STATE_DIR" 2>/dev/null || fail "cannot create state dir"
+  booted=$(read_boot_slot_cache || printf 'error')
+  if [ "$booted" = "error" ]; then
+    booted=$(qbootctl_current_slot || printf 'error')
+  fi
+  if [ "$booted" = "error" ]; then
+    booted=$(qbootctl_active_slot || printf 'error')
+  fi
+  case "$booted" in a|b) ;; *) fail "boot: cannot determine current booted slot";; esac
+  active_before=$(qbootctl_active_slot || printf 'error')
+  case "$booted" in a) target=b; target_num=1 ;; b) target=a; target_num=0 ;; esac
+
+  read_token
+  prev_token=""
+  case "$TOKEN" in a|b) prev_token=$TOKEN ;; *) prev_token="" ;; esac
+
+  if [ "$mode" = "one-time" ]; then
+    token_out=$booted
+  else
+    token_out=""
+  fi
+  if ! write_token "$token_out"; then
+    fail "boot $mode: cannot write boot-next token"
+  fi
+  qbootctl_run -s "$target"
+  qrc=$?
+  active_after=$(qbootctl_active_slot || printf 'error')
+  if [ "$qrc" != "0" ] || [ "$active_after" != "$target" ]; then
+    log "boot $mode set-active failed rc=$qrc active_after=$active_after token=$token_out"
+    # Best-effort rollback active and token.
+    if [ "$active_before" = "a" ] || [ "$active_before" = "b" ]; then
+      qbootctl_run -s "$active_before" >/dev/null 2>&1 || true
+    else
+      qbootctl_run -s "$booted" >/dev/null 2>&1 || true
+    fi
+    write_token "$prev_token" >/dev/null 2>&1 || true
+    fail "boot $mode: qbootctl set-active slot $target failed; rollback attempted"
+  fi
+  say "boot.ok mode=$mode target_slot=$target token=${token_out:-empty} active_slot=$active_after booted_slot=$booted reboot_required=yes"
+  log "boot ok mode=$mode target=$target token=${token_out:-empty} booted=$booted active_before=$active_before"
+}
+
+cmd=${1:-status}
+if [ $# -gt 0 ]; then shift; fi
+case "$cmd" in
+  version)
+    say "sallyport $VERSION"
+    ;;
+  help|-h|--help)
+    usage
+    ;;
+  status)
+    do_status
+    ;;
+  agent)
+    do_agent
+    ;;
+  boot)
+    do_boot "$@"
+    ;;
+  *)
+    printf 'SALLYPORT_ERROR: unknown command %s\n' "$cmd" >&2
+    usage >&2
+    exit 64
+    ;;
+esac

@@ -1,6 +1,6 @@
 id=sallyport
 name=Sallyport
-version=0.2.0
-versionCode=2
+version=0.3.0
+versionCode=3
 author=Eason20000
-description=Guarded Android/UEFI boot-slot companion (pagani profile; arm/rearm/restore)
+description=Guarded Android/UEFI boot-slot companion (pagani; boot-next one-time/switch)

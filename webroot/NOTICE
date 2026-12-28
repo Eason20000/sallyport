@@ -1,0 +1,4 @@
+Sallyport WebUI uses:
+- MDUI 2.1.5 (MIT, Copyright 2016-present zdhxiong) — see MDUI-PROVENANCE.md and mdui-LICENSE.
+- KernelSU WebUI exec bridge shape adapted from the kernelsu JavaScript library
+  (https://github.com/tiann/KernelSU, Apache-2.0, Copyright KernelSU contributors).

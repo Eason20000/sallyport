@@ -1,6 +1,7 @@
 #!/system/bin/sh
-# KernelSU late_start service: perform one read-only audit after Android boot.
-# The service itself never writes boot/slot/misc/GPT partitions.
+# SPDX-License-Identifier: GPL-3.0-only
+# KernelSU late_start service: after boot completes, consume optional boot-next
+# token once and record a read-only audit. It never polls boot-next repeatedly.
 set -u
 umask 077
 PATH=/system/bin:/vendor/bin:/data/adb/ksu/bin:${PATH:-}
@@ -21,4 +22,7 @@ while [ "$(getprop sys.boot_completed 2>/dev/null | tr -d '\r\n')" != "1" ]; do
 done
 
 [ -r "$MODDIR/sallyportctl" ] || { echo "sallyport: missing sallyportctl" >> "$DATA_DIR/sallyport.log"; exit 1; }
-exec /system/bin/sh "$MODDIR/sallyportctl" audit >> "$DATA_DIR/service.log" 2>&1
+/system/bin/sh "$MODDIR/sallyportctl" agent >> "$DATA_DIR/service.log" 2>&1
+agent_rc=$?
+/system/bin/sh "$MODDIR/sallyportctl" status >> "$DATA_DIR/service.log" 2>&1 || true
+exit "$agent_rc"
