@@ -351,6 +351,26 @@ assert_eq "decommission cleared token" "" "$(tr -d ' \r\n' < "$ESP/EFI/sallyport
 if [ -e "$DATA/payloads/slot-a.env" ]; then fail_test "decommission removed descriptor"; else pass "decommission removed descriptor"; fi
 assert_contains "decommission output" 'decommission.ok' "$OUT"
 
+# legacy backup migration: remove new per-slot backup and legacy restore works
+write_props 1 1 _b
+mkdir -p "$DATA/backups"
+cp "$DATA/backups/stock/boot_a.img" "$DATA/backups/boot_a.img"
+cp "$DATA/backups/stock/boot_a.img.sha256" "$DATA/backups/boot_a.img.sha256"
+rm -rf "$DATA/backups/stock"
+make_file "$DEV/boot_a" "$BOOT_SIZE" O
+mkdir -p "$DATA/payloads"
+cat > "$DATA/payloads/slot-a.env" <<EOF
+SLOT_SUFFIX=_a
+SLOT_SHA256=$(sha "$DEV/boot_a")
+PAYLOAD_VERSION=0.9
+RAW_SHA256=$(printf '0%.0s' $(seq 1 64))
+EOF
+run_sal decommission --confirm
+assert_eq "legacy backup decommission rc" 0 "$RC"
+assert_eq "legacy backup restored stock a" "$STOCK_A" "$(sha "$DEV/boot_a")"
+assert_eq "legacy backup migrated to per-slot" "$STOCK_A" "$(sha "$DATA/backups/stock/boot_a.img")"
+assert_contains "legacy migration output" 'backup.migrate=legacy_to_stock_dir' "$OUT"
+
 # decommission already stock still clears token without backup requirement
 write_props 1 1 _b
 printf '%s\n' a > "$ESP/EFI/sallyport/boot-next"

@@ -643,6 +643,18 @@ classify_boot_slot() {
   return 0
 }
 
+check_legacy_stock_backup() {
+  suffix=$1
+  limg="$DATA_DIR/backups/boot${suffix}.img"
+  lsha="$DATA_DIR/backups/boot${suffix}.img.sha256"
+  [ -f "$limg" ] && [ ! -L "$limg" ] && [ -f "$lsha" ] && [ ! -L "$lsha" ] || return 1
+  expected=$(stock_hash_for_suffix "$suffix")
+  [ -n "$expected" ] || return 1
+  rec=$(cat "$lsha" 2>/dev/null | tr -d ' \r\n')
+  actual=$(sha256_file "$limg" 2>/dev/null) || return 1
+  [ "$rec" = "$expected" ] && [ "$actual" = "$expected" ]
+}
+
 check_stock_backup() {
   suffix=$1
   bdir="$DATA_DIR/backups/stock"
@@ -664,6 +676,10 @@ check_stock_backup() {
     BACKUP_STATE=invalid
     return 1
   fi
+  if check_legacy_stock_backup "$suffix"; then
+    BACKUP_STATE=legacy
+    return 0
+  fi
   return 1
 }
 
@@ -672,9 +688,31 @@ ensure_stock_backup() {
   bdir="$DATA_DIR/backups/stock"
   bimg="$bdir/boot${suffix}.img"
   bsha="$bdir/boot${suffix}.img.sha256"
+  limg="$DATA_DIR/backups/boot${suffix}.img"
+  lsha="$DATA_DIR/backups/boot${suffix}.img.sha256"
   expected=$(stock_hash_for_suffix "$suffix")
   [ -n "$expected" ] || fail "missing stock hash in profile for slot $suffix"
   if check_stock_backup "$suffix"; then
+    if [ "$BACKUP_STATE" = "legacy" ]; then
+      say "backup.migrate=legacy_to_stock_dir slot=$suffix"
+      mkdir -p "$bdir" 2>/dev/null || fail "cannot create stock backup dir"
+      chmod 700 "$DATA_DIR" "$DATA_DIR/backups" "$bdir" 2>/dev/null || true
+      tmpimg="$bdir/.boot${suffix}.img.tmp.$$"
+      dd if="$limg" of="$tmpimg" bs=4096 2>/dev/null || fail "legacy backup migrate dd failed"
+      sync
+      actual=$(sha256_file "$tmpimg" 2>/dev/null) || fail "legacy backup migrate hash failed"
+      [ "$actual" = "$expected" ] || { rm -f "$tmpimg"; fail "legacy backup migrate hash mismatch"; }
+      chmod 600 "$tmpimg" 2>/dev/null || true
+      mv -f "$tmpimg" "$bimg" || fail "cannot install migrated stock backup"
+      tmp="$bsha.tmp.$$"
+      printf '%s\n' "$expected" > "$tmp" || fail "cannot write migrated stock backup sha"
+      sync
+      mv -f "$tmp" "$bsha" || fail "cannot rename migrated stock backup sha"
+      chmod 600 "$bsha" 2>/dev/null || true
+      sync
+      BACKUP_STATE=valid
+      log "migrated legacy stock backup slot=$suffix"
+    fi
     return 0
   fi
   if [ "$BACKUP_STATE" = "invalid" ]; then
@@ -950,7 +988,8 @@ do_status() {
   say "audit.manifest_ok=$([ "$PAYLOAD_MANIFEST_OK" = "1" ] && echo yes || echo no)"
   say "audit.blocked_reason=$BLOCKED_REASON"
   say "audit.result=$AUDIT_RESULT"
-  log "status result=$AUDIT_RESULT blocked=$BLOCKED_REASON payload=$PAYLOAD_CLASS boot_next=${ESP_TOKEN:-unreadable}"
+  if [ -z "$ESP_TOKEN" ]; then token_label=empty; else token_label=$ESP_TOKEN; fi
+  log "status result=$AUDIT_RESULT blocked=$BLOCKED_REASON payload=$PAYLOAD_CLASS boot_next=$token_label"
 }
 
 # ---------- payload update ----------
@@ -1156,7 +1195,9 @@ do_decommission() {
   if [ "$SLOT_CLASS" = "stock-known" ] && [ "$SLOT_SHA" = "$expected" ]; then
     say "decommission.boot=already_stock"
   else
-    check_stock_backup "$suffix" || fail "stock backup missing or invalid for slot $suffix"
+    ensure_stock_backup "$suffix" || fail "stock backup missing or invalid for slot $suffix"
+    bdir="$DATA_DIR/backups/stock"
+    bimg="$bdir/boot${suffix}.img"
     dd if="$bimg" of="$(part_path "boot${suffix}")" bs=4096 2>/dev/null || fail "decommission dd failed"
     sync
     actual=$(sha256_part "boot${suffix}" 2>/dev/null) || actual=error
