@@ -8,7 +8,7 @@
   let busy = false;
 
   if (window.mdui && typeof window.mdui.setTheme === "function") {
-    try { window.mdui.setTheme("auto"); } catch (e) { /* ignore */ }
+    try { window.mdui.setTheme("dark"); } catch (e) { /* ignore */ }
   }
 
   function confirmMd(opts) {
@@ -41,6 +41,7 @@
   function setOutput(text) { el("output").textContent = text || "(no output)"; }
   function setBusy(v) {
     busy = v;
+    el("progress").style.display = v ? "block" : "none";
     for (const id of ids) el(id).disabled = v;
     if (!v) renderActions();
   }

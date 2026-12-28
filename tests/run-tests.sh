@@ -272,6 +272,7 @@ assert_eq "one-time rc" 0 "$RC"
 assert_eq "one-time token is current b" b "$(tr -d ' \r\n' < "$ESP/EFI/sallyport/boot-next")"
 assert_eq "one-time active target a" 0 "$(grep '^active=' "$BCTL_STATE" | cut -d= -f2)"
 assert_contains "one-time output" 'mode=one-time' "$OUT"
+assert_contains "one-time output active target" 'active_slot=a' "$OUT"
 assert_contains "one-time output token b" 'token=b' "$OUT"
 
 # rollback if set-active fails: token restored empty, active unchanged

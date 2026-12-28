@@ -190,7 +190,6 @@ do_agent() {
       ;;
   esac
 
-  target_num=$(slot_letter_to_num "$token")
   qbootctl_run -s "$token"
   if [ "$qrc" != "0" ]; then
     log "agent qbootctl set-active slot=$token failed rc=$qrc output=$qout"
@@ -248,7 +247,7 @@ do_boot() {
   fi
   case "$booted" in a|b) ;; *) fail "boot: cannot determine current booted slot";; esac
   active_before=$(qbootctl_active_slot || printf 'error')
-  case "$booted" in a) target=b; target_num=1 ;; b) target=a; target_num=0 ;; esac
+  case "$booted" in a) target=b ;; b) target=a ;; esac
 
   read_token
   prev_token=""

@@ -113,6 +113,16 @@
             test "$actual_pad" = "$pad_sha"
             touch $out
           '';
+          shellcheck = pkgs.runCommand "sallyport-shellcheck" {
+            nativeBuildInputs = [ pkgs.shellcheck ];
+          } ''
+            shellcheck -s sh ${./android/sallyportctl}
+            shellcheck -s sh ${./android/service.sh}
+            shellcheck -s sh ${./android/customize.sh}
+            shellcheck -s sh ${./nixos/sallyportctl}
+            shellcheck -s bash ${./tests/run-tests.sh}
+            touch $out
+          '';
           webui-assets = pkgs.runCommand "sallyport-webui-assets" { } ''
             echo "3c7d103eedf6ba0f2ff8304258d2becd66cbb3a2bafc5f41a2004ac0e5801fef  ${./webroot/mdui.global.js}" | sha256sum -c -
             echo "6ec44497a312b98164ba82fdbc445268f68e44147cb3a7730d53ac83e1ce20d6  ${./webroot/mdui.css}" | sha256sum -c -

@@ -6,6 +6,7 @@ body { background: rgb(var(--mdui-color-background)); color: rgb(var(--mdui-colo
 .app-bar h1 { margin: 0; font-size: 1.6rem; font-weight: 600; }
 .subtitle { margin: 2px 0 0; opacity: .72; font-size: .86rem; }
 .banner { padding: 14px 16px; font-weight: 500; }
+#progress { width: 100%; }
 .banner.ok { color: rgb(var(--mdui-color-primary)); }
 .banner.warn { color: rgb(var(--mdui-color-tertiary)); }
 .banner.err { color: rgb(var(--mdui-color-error)); }
