@@ -758,12 +758,12 @@ read_boot_next_mounted() {
 }
 
 write_boot_next_mounted() {
-  token=$1
+  token_arg=$1
   d="$ESP_DIR/EFI/sallyport"
   mkdir -p "$d" 2>/dev/null || return 1
   TMP_TOKEN="$d/.boot-next.tmp.$$"
-  if [ -n "$token" ]; then
-    printf '%s\n' "$token" > "$TMP_TOKEN" 2>/dev/null || return 1
+  if [ -n "$token_arg" ]; then
+    printf '%s\n' "$token_arg" > "$TMP_TOKEN" 2>/dev/null || return 1
   else
     : > "$TMP_TOKEN" 2>/dev/null || return 1
   fi
@@ -772,7 +772,7 @@ write_boot_next_mounted() {
   TMP_TOKEN=""
   sync
   read_boot_next_mounted
-  [ "$ESP_TOKEN" = "$token" ]
+  [ "$ESP_TOKEN" = "$token_arg" ]
 }
 
 read_boot_next_ro() {

@@ -132,12 +132,12 @@ read_token() {
 }
 
 write_token() {
-  token=$1
+  token_arg=$1
   d="$BOOT_DIR/EFI/sallyport"
   mkdir -p "$d" 2>/dev/null || return 1
   tmp="$d/.boot-next.tmp.$$"
-  if [ -n "$token" ]; then
-    printf '%s\n' "$token" > "$tmp" 2>/dev/null || return 1
+  if [ -n "$token_arg" ]; then
+    printf '%s\n' "$token_arg" > "$tmp" 2>/dev/null || return 1
   else
     : > "$tmp" 2>/dev/null || return 1
   fi
@@ -145,7 +145,7 @@ write_token() {
   mv -f "$tmp" "$d/boot-next" 2>/dev/null || return 1
   sync
   read_token
-  [ "$TOKEN" = "$token" ]
+  [ "$TOKEN" = "$token_arg" ]
 }
 
 record_booted_slot() {

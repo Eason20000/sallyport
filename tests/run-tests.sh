@@ -272,6 +272,7 @@ assert_eq "one-time rc" 0 "$RC"
 assert_eq "one-time token is current b" b "$(tr -d ' \r\n' < "$ESP/EFI/sallyport/boot-next")"
 assert_eq "one-time active target a" 0 "$(grep '^active=' "$BCTL_STATE" | cut -d= -f2)"
 assert_contains "one-time output" 'mode=one-time' "$OUT"
+assert_contains "one-time output token b" 'token=b' "$OUT"
 
 # rollback if set-active fails: token restored empty, active unchanged
 write_props 1 1 _b
@@ -299,6 +300,7 @@ assert_eq "agent apply rc" 0 "$RC"
 assert_eq "agent active b" 1 "$(grep '^active=' "$BCTL_STATE" | cut -d= -f2)"
 assert_eq "agent cleared token" "" "$(tr -d ' \r\n' < "$ESP/EFI/sallyport/boot-next")"
 assert_contains "agent apply output" 'action=apply' "$OUT"
+assert_contains "android agent output token b" 'token=b' "$OUT"
 assert_contains "agent set-active b" 'set-active-boot-slot 1' "$(cat "$BCTL_LOG")"
 
 # Agent refuses invalid token and preserves it
@@ -390,6 +392,7 @@ assert_eq "nix agent apply rc" 0 "$RC"
 assert_eq "nix agent active a" a "$(grep '^active=' "$NIX_QSTATE" | cut -d= -f2)"
 assert_eq "nix agent token cleared" "" "$(tr -d ' \r\n' < "$NDIR/boot/EFI/sallyport/boot-next")"
 assert_contains "nix agent output" 'action=apply' "$OUT"
+assert_contains "nix agent output token a" 'token=a' "$OUT"
 
 # NixOS one-time from booted b -> token b, active target a
 printf '%s\n' '' > "$NDIR/boot/EFI/sallyport/boot-next"
@@ -401,6 +404,7 @@ assert_eq "nix one-time rc" 0 "$RC"
 assert_eq "nix one-time token b" b "$(tr -d ' \r\n' < "$NDIR/boot/EFI/sallyport/boot-next")"
 assert_eq "nix one-time active a" a "$(grep '^active=' "$NIX_QSTATE" | cut -d= -f2)"
 assert_contains "nix one-time output" 'mode=one-time' "$OUT"
+assert_contains "nix one-time output token b" 'token=b' "$OUT"
 
 # NixOS switch from booted a -> clear token, active target b
 printf '%s\n' a > "$NDIR/boot/EFI/sallyport/boot-next"
