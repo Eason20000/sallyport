@@ -9,7 +9,7 @@ let
       ./qbootctl-pagani.patch
     ];
   });
-  sallyportctl = pkgs.writeShellScript "sallyportctl" ''
+  sallyportctl = pkgs.writeShellScriptBin "sallyportctl" ''
     export PATH="${lib.makeBinPath [ pkgs.coreutils ]}:''${PATH:-/run/current-system/sw/bin}"
     export SALLYPORT_QBOOTCTL="${qbootctl}/bin/qbootctl"
     export SALLYPORT_BOOT_DIR="${cfg.bootDir}"
@@ -44,7 +44,7 @@ in
       serviceConfig = {
         Type = "oneshot";
         RemainAfterExit = true;
-        ExecStart = "${sallyportctl} agent";
+        ExecStart = "${sallyportctl}/bin/sallyportctl agent";
         UMask = "0077";
         PrivateTmp = true;
         ProtectHome = true;
