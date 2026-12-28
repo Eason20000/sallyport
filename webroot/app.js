@@ -8,7 +8,7 @@
   let busy = false;
 
   if (window.mdui && typeof window.mdui.setTheme === "function") {
-    try { window.mdui.setTheme("dark"); } catch (e) { /* ignore */ }
+    try { window.mdui.setTheme("auto"); } catch (e) { /* ignore */ }
   }
 
   function confirmMd(opts) {

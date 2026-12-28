@@ -1,11 +1,16 @@
 <!doctype html>
-<html lang="en" class="mdui-theme-dark">
+<html lang="en" class="mdui-theme-auto">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-  <meta name="color-scheme" content="dark">
+  <meta name="color-scheme" content="light dark">
   <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; font-src 'self'; img-src 'self' data:">
   <title>Sallyport</title>
+  <style>
+    /* Avoid a white first frame before external stylesheets/JS load; always follow system scheme. */
+    html { color-scheme: light dark; background: Canvas; }
+    body { margin: 0; background: Canvas; color: CanvasText; }
+  </style>
   <link rel="stylesheet" href="mdui.css">
   <link rel="stylesheet" href="style.css">
 </head>
